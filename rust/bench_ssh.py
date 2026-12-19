@@ -57,15 +57,33 @@ DONE = (
     "\x1b[6;1H? for shortcuts\x1b[4;1H› 한\x1b[4;5H\x1b[?2026l"
 ).encode()
 USAGE = (
-    "Usage: bench_ssh.py /usr/bin/ssh SSHIFT [rounds] [--cold]\n"
+    "Usage: bench_ssh.py /usr/bin/ssh SSHIFT [rounds] [--cold|--cjk]\n"
     "  A=/usr/bin/ssh direct vs B=sshift herdr. Default rounds=5; alternate AB, BA.\n"
     "  SSHIFT_BENCH_HOST: safe ASCII SSH alias.\n"
     "  --cold     hello/prompt/3 Korean keys, t3 fallback, granted first-paint hold\n"
+    "  --cjk      committed UTF-8 CJK keys vs synthetic peer; default rounds=1\n"
     "  Warm path then: 1MiB header-trigger, then the same 1MiB as <=64KiB frames\n"
     "  with independent input timing (stderr ack during a 250ms stdout stall).\n"
     "  Synthetic peer: python3 -u -c … connect --session bench\n"
 )
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+CJK_MEASURED = 4
+CJK_CASES = (
+    ("한", "한"),
+    ("あ", "あ"),
+    ("ア", "ア"),
+    ("漢", "漢"),
+    ("你", "你"),
+    ("好", "好"),
+    ("汉", "汉"),
+    ("語", "語"),
+    ("。", "。"),
+    ("、", "、"),
+    ("ｶ", "ｶ"),
+    ("が", "が"),
+    ("か+U+3099", "か\u3099"),
+)
+CJK_VALIDATED = len(CJK_CASES) * (1 + CJK_MEASURED)
 
 PEER = r"""
 import fcntl, os, select, sys, time
@@ -323,9 +341,35 @@ def run_cold():
     sys.stderr.write("validated=%d\n" % n)
     sys.stderr.flush()
 
+def run_cjk():
+    i = sys.argv.index("cjk")
+    reps = int(sys.argv[i + 1])
+    samples = [bytes.fromhex(h) for h in sys.argv[i + 2:]]
+    if not samples or reps < 1:
+        raise ValueError("cjk args")
+    buf = bytearray()
+    read_line(buf, deadline(15))
+    os.write(1, HELLO_OK)
+    ch, kind, payload = read_frame(buf, deadline(15))
+    if not (ch == 0 and kind == DATA and payload == (
+        b'{"method":"terminal.attach","id":1,"params":{"rows":10,"cols":80}}'
+    )):
+        raise ValueError("peer attach %r" % payload)
+    emit(0, ATTACH_OK)
+    n = 0
+    for _phase in ("warm",) + tuple(range(reps)):
+        for inp in samples:
+            emit(CH, PROMPT)
+            expect_data(buf, inp)
+            n += 1
+            emit(CH, (b"~CACK:%04d~" % n) + inp)
+            emit(CH, PROMPT)
+    sys.stderr.write("validated=%d\n" % n)
+    sys.stderr.flush()
+
 if __name__ == "__main__":
     try:
-        run_cold() if "cold" in sys.argv else run()
+        run_cjk() if "cjk" in sys.argv else run_cold() if "cold" in sys.argv else run()
     except Exception as e:
         sys.stderr.write("peer_error=%s\n" % e)
         sys.stderr.flush()
@@ -429,6 +473,17 @@ def fmt_ms(ns_list):
         min(vals),
         max(vals),
         len(vals),
+    )
+
+
+def fmt_cjk_case(label, s):
+    preview = fmt_ms(s["preview"]) if s["preview"] else "n/a"
+    return "  %s preview=%s previews=%d remote=%s errors=%d" % (
+        label,
+        preview,
+        s["previews"],
+        fmt_ms(s["remote"]),
+        s["errors"],
     )
 
 
@@ -942,14 +997,113 @@ def run_cold_binary(binary, env, host, direct):
     return out, validated, errors
 
 
+def run_cjk_binary(binary, env, host, direct):
+    hexes = " ".join(text.encode("utf-8").hex() for _, text in CJK_CASES)
+    cmd = "python3 -u -c %s connect --session bench cjk %d %s" % (
+        shlex.quote(PEER.strip()),
+        CJK_MEASURED,
+        hexes,
+    )
+    err_r, err_w = os.pipe()
+    proc = None
+    errors = []
+    samples = {
+        label: {"preview": [], "remote": [], "previews": 0, "errors": 0}
+        for label, _ in CJK_CASES
+    }
+    validated = 0
+    sink = bytearray()
+    try:
+        proc = subprocess.Popen(
+            launch_cmd(binary, host, cmd, direct),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_w,
+            env=env,
+            bufsize=0,
+        )
+        os.close(err_w)
+        err_w = None
+        io = IO(proc.stdout.fileno(), proc.stdin.fileno())
+        io.write(HELLO)
+        try:
+            got = io.line(15, "connect")
+            if got != HELLO_OK and b'"framed":true' not in got:
+                raise ValueError("connect")
+            io.write(pack(0, ATTACH))
+            skip_until(io, 0, [ATTACH_OK], 15)
+        except (TimeoutError, EOFError, ValueError):
+            raise TimeoutError("connect")
+        n = 0
+        for phase in ("warm",) + tuple(range(CJK_MEASURED)):
+            for label, text in CJK_CASES:
+                n += 1
+                inp = text.encode("utf-8")
+                ack = b"~CACK:%04d~" % n
+                try:
+                    first, remote, saw = cycle(io, label, inp, ack, inp)
+                except Exception:
+                    samples[label]["errors"] += 1
+                    raise
+                if phase == "warm":
+                    continue
+                if saw:
+                    samples[label]["preview"].append(first)
+                samples[label]["remote"].append(remote)
+                samples[label]["previews"] += int(saw)
+                if direct and saw:
+                    samples[label]["errors"] += 1
+                    errors.append("%s: preview" % label)
+        drain_stderr(err_r, sink)
+        wait_err = time.monotonic() + 15
+        while b"validated=" not in bytes(sink) and time.monotonic() < wait_err:
+            r, _, _ = select.select(
+                [err_r], [], [], max(0.0, wait_err - time.monotonic())
+            )
+            if not r:
+                break
+            chunk = os.read(err_r, 8192)
+            if not chunk:
+                break
+            sink.extend(chunk)
+        validated, peer_error = parse_stderr_validated(sink)
+        if peer_error:
+            errors.append("peer_error")
+            validated = 0
+        if validated != CJK_VALIDATED:
+            errors.append("validated")
+        proc.stdin.close()
+        proc.wait(timeout=15)
+    except Exception as e:
+        cat = e.args[0] if e.args and isinstance(e.args[0], str) else type(e).__name__
+        if not isinstance(cat, str) or "\n" in cat or len(cat) > 40:
+            cat = type(e).__name__
+        errors.append(cat)
+        try:
+            drain_stderr(err_r, sink)
+        except Exception:
+            pass
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    finally:
+        if err_w is not None:
+            os.close(err_w)
+        os.close(err_r)
+    return samples, validated, errors
+
+
 def main(argv):
     if len(argv) > 1 and argv[1] in ("-h", "--help"):
         sys.stderr.write(USAGE)
         return 0
     args = argv[1:]
     cold = "--cold" in args
-    if cold:
-        args = [x for x in args if x != "--cold"]
+    cjk = "--cjk" in args
+    if cold and cjk:
+        sys.stderr.write("use --cold or --cjk, not both\n")
+        return 2
+    args = [x for x in args if x not in ("--cold", "--cjk")]
     if len(args) < 2:
         sys.stderr.write(USAGE)
         return 2
@@ -957,7 +1111,7 @@ def main(argv):
     if a != "/usr/bin/ssh" or not os.path.isabs(b):
         sys.stderr.write("A must be /usr/bin/ssh; B path must be absolute\n" + USAGE)
         return 2
-    rounds = int(args[2]) if len(args) > 2 else 5
+    rounds = int(args[2]) if len(args) > 2 else (1 if cjk else 5)
     host = os.environ.get("SSHIFT_BENCH_HOST", "")
     if not HOST_RE.fullmatch(host):
         sys.stderr.write("SSHIFT_BENCH_HOST must be a safe ASCII SSH alias\n")
@@ -980,6 +1134,8 @@ def main(argv):
         agg[p]["t3"] = {"first": [], "remote": [], "previews": 0}
         agg[p]["hold"] = {"first": [], "remote": [], "visible": 0}
         agg[p]["recover"] = {"first": [], "remote": [], "previews": 0}
+        for label, _ in CJK_CASES:
+            agg[p][label] = {"preview": [], "remote": [], "previews": 0, "errors": 0}
     failed = 0
     try:
         for r in range(rounds):
@@ -990,12 +1146,16 @@ def main(argv):
                     samples, validated, errors = run_cold_binary(path, env, host, direct)
                     backup = None
                     load = None
+                elif cjk:
+                    samples, validated, errors = run_cjk_binary(path, env, host, direct)
+                    backup = None
+                    load = None
                 else:
                     samples, backup, load, validated, errors = run_binary(
                         path, env, host, direct
                     )
                 label = "%s %s" % (tags[path], os.path.basename(path))
-                extra = " cold" if cold else ""
+                extra = " cold" if cold else " cjk" if cjk else ""
                 print("round %d %s%s" % (r + 1, label, extra))
                 if cold:
                     for k in ("hello", "prompt"):
@@ -1030,6 +1190,15 @@ def main(argv):
                         % (fmt_ms(s["first"]), fmt_ms(s["remote"]), s["visible"])
                     )
                     want = 6
+                elif cjk:
+                    for case, _ in CJK_CASES:
+                        s = samples[case]
+                        agg[path][case]["preview"].extend(s["preview"])
+                        agg[path][case]["remote"].extend(s["remote"])
+                        agg[path][case]["previews"] += s["previews"]
+                        agg[path][case]["errors"] += s["errors"]
+                        print(fmt_cjk_case(case, s))
+                    want = CJK_VALIDATED
                 else:
                     for name in ("han", "click", "wheel"):
                         s = samples[name]
@@ -1078,8 +1247,9 @@ def main(argv):
                     print("  abort connect")
                     return 1
         print("aggregate")
+        mode = " cold" if cold else " cjk" if cjk else ""
         for path in (a, b):
-            print(" %s %s%s" % (tags[path], os.path.basename(path), " cold" if cold else ""))
+            print(" %s %s%s" % (tags[path], os.path.basename(path), mode))
             g = agg[path]
             if cold:
                 print("  hello %s" % fmt_ms(g["hello"]))
@@ -1100,6 +1270,9 @@ def main(argv):
                     "  hold first %s remote %s visible=%d"
                     % (fmt_ms(s["first"]), fmt_ms(s["remote"]), s["visible"])
                 )
+            elif cjk:
+                for case, _ in CJK_CASES:
+                    print(fmt_cjk_case(case, g[case]))
             else:
                 for name in ("han", "click", "wheel"):
                     s = g[name]

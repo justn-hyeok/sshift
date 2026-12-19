@@ -9,6 +9,8 @@ The remote app receives your original input. Its next screen update replaces the
 
 In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean syllable was **0.147ms**. The remote acknowledgement took **373.233ms** on the same connection setup.
 
+[CJK benchmarks](BENCHMARKS.md#cjk-benchmarks) · v0.2.2 previews committed Hangul locally. Japanese and Chinese samples appeared with the remote echo. The test excludes IME composition and candidate selection.
+
 **Previews are off by default.** Keep them off for passwords, tokens, and verification codes. Prompt detection is still under active development.
 
 ## Choose one installation
