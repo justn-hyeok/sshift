@@ -61,7 +61,7 @@ impl Agent {
         }
     }
 
-    pub(crate) fn prompt(self, s: &Screen, supported: impl Fn(char) -> bool) -> Option<Draft> {
+    pub(crate) fn prompt(self, s: &Screen, allowed: impl Fn(&str) -> bool) -> Option<Draft> {
         let (y, x) = s.cursor_position();
         let (rows, cols) = s.size();
         if y == 0 || y + 1 >= rows || x < 2 || x >= cols || s.hide_cursor() {
@@ -97,7 +97,7 @@ impl Agent {
         }
         let text = cells(s, y, 2, x);
         let hint = cells(s, y, x, cols).trim_end().to_owned();
-        if text.width() != usize::from(x - 2) || !text.chars().all(supported) {
+        if text.width() != usize::from(x - 2) || !allowed(&text) {
             return None;
         }
 

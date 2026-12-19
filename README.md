@@ -89,6 +89,10 @@ To try a locally installed CLI without SSH, run `sshift --predict --local -- cod
 - `ko` predicts ASCII, committed Korean syllables and compatibility jamo.
 - `auto` is the default. In the Rust client, it adds hiragana, katakana, common Han characters and selected punctuation to `ko`. Herdr uses this mode.
 
+**Rust development build** · In `auto` mode, the [input preview](BENCHMARKS.md#multilingual-input) also covers French, German, Spanish, Portuguese, Russian, Ukrainian, Greek, Vietnamese and Thai. These additions are not in the v0.2.3 downloads.
+
+For example, the preview keeps the marks in `กิ้` with their base letter when wrapping a line. It skips a mark with no matching base or more than three combining marks on one letter. A remote editor can handle Backspace differently, so its next update may correct the preview.
+
 Your OS handles composition and candidate selection. Precomposed `が` can appear locally. A decomposed sequence such as `か` plus U+3099 waits for remote echo. The relay forwards original
 input bytes even when a preview is unavailable. Prediction depends on the CLI
 version, terminal layout and prompt wording. It can fall back to remote echo,
@@ -106,7 +110,9 @@ sshift --no-predict my-host -- codex
 ```
 
 With prediction enabled, sshift checks visible terminal text for common
-English and Korean credential prompts. The Rust client also checks for common Japanese and Chinese prompts. It suppresses new previews during
+English and Korean credential prompts. The Rust client also checks for common
+Japanese and Chinese prompts. The development build checks selected credential
+labels in the nine additional languages listed above. It suppresses new previews during
 incomplete screen updates. A matching label in ordinary conversation can
 also suppress previews.
 

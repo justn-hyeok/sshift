@@ -157,17 +157,33 @@ pub(crate) fn sensitive(line: &str) -> bool {
         Regex::new(concat!(
         r"(?i)(?:^|[^a-z0-9])(?:pass\s*(?:word|phrase|code|key)|pin|otp|totp|2fa|mfa|token|api[ _-]*key|",
         r"(?:access|secret|private)[ _-]*key|secret|one[ -]*time(?:[ -]*code)?|",
-        r"(?:verification|authentication|security|recovery|backup|login|device|confirmation)[ -]*code)|",
+        r"(?:verification|authentication|security|recovery|backup|login|device|confirmation)[ -]*code|",
+        r"mot\s*de\s*passe|passwort|kennwort|contrase[ñn]\u{0303}?a|senha|m[aậ](?:\u{0323}\u{0302})?t\s*kh[aẩ](?:\u{0302}\u{0309})?u|",
+        r"code\s*(?:de\s*)?(?:v[eé]rification|validation|confirmation)|",
+        r"(?:best[äa]tigungs|verifizierungs|sicherheits)[ -]?code|einmal[ -]?(?:code|passwort)|",
+        r"c[oó]digo\s*(?:de\s*)?(?:verificaci[oó]n|confirmaci[oó]n|verifica[cç][aã]o|confirma[cç][aã]o)|",
+        r"m[ãa]\s*x[áa]c\s*(?:minh|th[ựu]c)|jeton|cl[eé]\s*api|clave\s*api|chave\s*api|",
+        r"api[\s-]*schl[uü]ssel|kh[oó]a\s*api)|",
         r"비밀\s*번호|패스키|패스워드|암호|토큰|핀\s*번호|(?:인증|보안|일회용)\s*(?:번호|코드|문자)|",
         r"(?:API|비밀|개인)\s*키|",
         r"パスワード|パス(?:キー|フレーズ|コード)|暗証\s*番号|トークン|ワンタイム(?:\s*(?:パスワード|コード))?|",
         r"(?:認証|確認|検証|セキュリティ)\s*コード|(?:API|秘密)\s*(?:キー|鍵)|",
         r"密[码碼]|口令|令牌|(?:验证|驗證|确认|確認|认证|認證|校验|校驗|安全|动态|動態)\s*[码碼]|",
-        r"(?:API\s*)?(?:密钥|金鑰)|私[钥鑰]"
+        r"(?:API\s*)?(?:密钥|金鑰)|私[钥鑰]|",
+        r"пароль(?:\s*(?:пользователя|користувача))?|токен|",
+        r"код\s*(?:подтверждения|проверки|підтвердження|перевірки)|",
+        r"(?:API|секретн(?:ый|ий))\s*ключ|ключ\s*API|",
+        r"κωδικός\s*(?:πρόσβασης|επαλήθευσης|επιβεβαίωσης)|διακριτικό|κλειδί\s*API|",
+        r"รหัสผ่าน|รหัสยืนยัน|โทเค็น|คีย์\s*API"
     )).unwrap()
     });
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:enter|type|paste|provide|input|confirm|verify)\b|输入|輸入").unwrap()
+        Regex::new(concat!(
+            r"(?i)\b(?:enter|type|paste|provide|input|confirm|verify)\b|输入|輸入|",
+            r"\b(?:entr(?:er|ez)|sais(?:ir|issez)|tap(?:er|ez)|eingeben|ingrese|introduzca|digite|insira)\b|",
+            r"введите|введіть|εισάγετε|\bnhập\b|กรอก|ป้อน"
+        ))
+        .unwrap()
     });
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -176,8 +192,10 @@ pub(crate) fn sensitive(line: &str) -> bool {
         .unwrap()
     });
     static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^([:：=]|(?:을|를)?\s*입력|(?:を|に)?\s*入力|输入|輸入|for\b.*[:：])")
-            .unwrap()
+        Regex::new(
+            r"(?i)^([:：=]|(?:을|를)?\s*입력|(?:を|に)?\s*入力|输入|輸入|for\b.*[:：]|ein(?:geben)?\b)",
+        )
+        .unwrap()
     });
     let line = line.trim();
     WORD.find_iter(line).any(|m| {
@@ -264,6 +282,59 @@ mod tests {
             "密码学入门",
             "トークンを更新する関数",
             "讨论令牌刷新逻辑",
+        ] {
+            assert!(!sensitive(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn sensitive_blocks_localized_credential_prompts() {
+        for line in [
+            "Mot de passe :",
+            "Passwort:",
+            "Contraseña:",
+            "Senha:",
+            "Пароль:",
+            "Пароль користувача:",
+            "Κωδικός πρόσβασης:",
+            "Mật khẩu:",
+            "รหัสผ่าน:",
+            "› Senha",
+            "Entrez le mot de passe",
+            "Passwort eingeben",
+            "Geben Sie das Passwort ein",
+            "Contrasen\u{303}a:",
+            "Ma\u{323}\u{302}t kha\u{302}\u{309}u:",
+            "Введіть пароль",
+            "Nhập mật khẩu",
+            "กรอกรหัสผ่าน",
+            "code de vérification:",
+            "Bestätigungscode:",
+            "código de verificación:",
+            "код подтверждения:",
+            "mã xác minh:",
+            "รหัสยืนยัน:",
+            "jeton:",
+            "clé API:",
+            "API-Schlüssel:",
+            "токен:",
+            "คีย์ API:",
+        ] {
+            assert!(sensitive(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn sensitive_allows_localized_discussion() {
+        for line in [
+            "contraseña segura",
+            "un mot de passe faible",
+            "Passwort manager",
+            "usar senha forte",
+            "обновить пароль позже",
+            "κωδικός στην τεκμηρίωση",
+            "mật khẩu mạnh",
+            "ใช้รหัสผ่านที่แข็งแรง",
         ] {
             assert!(!sensitive(line), "{line}");
         }

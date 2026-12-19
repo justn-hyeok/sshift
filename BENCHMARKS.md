@@ -4,6 +4,34 @@
 
 2026년 12월 20일 측정 · 모든 시간은 밀리초(ms)
 
+## Multilingual input
+
+The Rust development build previewed all 60 measured samples before the remote response. Each sample was sent as one UTF-8 input event. The times below are medians for the whole sample. They exclude IME composition and physical display latency.
+
+같은 SSH 경로에서 v0.2.3 플러그인과 개발판을 한 번씩 실행했다. 한 번에 표본 전체를 입력하고 원격 확인 전에 같은 문자열이 출력되는지 검사했다. 표본마다 1회 예열하고 4회 측정했다. 각 연결에서 예열을 포함한 75건이 모두 원격에 원본 그대로 도착했다.
+
+| 언어 | 입력 | v0.2.3 첫 표시 (ms) | 개발판 미리보기 (ms) | 개발판 원격 확인 (ms) |
+|---|---|---:|---:|---:|
+| 프랑스어 | `français` | 418.780 | 0.090 | 300.390 |
+| 독일어 | `Straße` | 426.867 | 0.111 | 301.524 |
+| 스페인어 | `¿Qué?` | 427.663 | 0.106 | 301.972 |
+| 포르투갈어 | `ação` | 440.685 | 0.127 | 300.042 |
+| 러시아어 | `Привет` | 435.715 | 0.114 | 300.983 |
+| 우크라이나어 | `Україна` | 446.018 | 0.300 | 301.041 |
+| 그리스어 | `κόσμος` | 421.528 | 0.132 | 303.705 |
+| 베트남어 | `tiếng Việt` | 436.986 | 0.116 | 301.690 |
+| 태국어 | `สวัสดี` | 467.672 | 0.239 | 301.456 |
+| 베트남어 분리형 | `ế` | 418.713 | 0.174 | 299.409 |
+| 태국어 결합 | `กิ้` | 443.806 | 0.099 | 302.496 |
+| 태국어 결합 | `น้ำ` | 427.713 | 0.137 | 298.693 |
+| 한국어 | `한` | 0.188 | 0.099 | 302.493 |
+| 일본어 | `あ` | 0.154 | 0.132 | 298.541 |
+| 중국어 | `你` | 1.011 | 0.107 | 300.500 |
+
+v0.2.3에서 첫 12개 표본은 원격 확인과 함께 표시됐고 마지막 3개는 로컬에서 먼저 표시됐다. 이 시험은 입력한 문자열이 언제 보이는지 비교한다. 네트워크 왕복 시간이나 언어별 타이핑 속도를 비교하기에는 표본 수가 적고 문자열 길이도 다르다.
+
+재현하려면 `rust/bench_ssh.py`의 `CJK_CASES`를 위 순서대로 각 입력을 이름과 값에 똑같이 넣은 15쌍으로 바꾸고 `--cjk`를 실행한다. 분리형 표본은 `e` + U+0302 + U+0301이다. 이번 측정에서는 실행 시점에만 표본과 예상 검증 수를 바꿨다. 저장소의 기본 `--cjk` 표본은 아래 13종이다.
+
 ## CJK benchmarks
 
 **CJK (Korean / Japanese / Chinese)** · The v0.2.3 pre-release Rust build previewed all 48 measured inputs across 12 supported samples before the remote echo. The decomposed kana sample waited for the echo. Each connection delivered all 65 inputs byte for byte, including warm-ups. Timing starts after IME composition, conversion and candidate selection.

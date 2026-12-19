@@ -119,7 +119,7 @@ pub(crate) struct Preview {
     parser: Parser,
     agent: Agent,
     korean: bool,
-    cjk: bool,
+    auto: bool,
     frame: Frame,
     prompt: Prompt,
     draft: Option<Draft>,
@@ -148,7 +148,7 @@ impl Preview {
             parser: Parser::new(rows.max(1), cols.max(1), 0),
             agent,
             korean: matches!(lang, "ko" | "auto"),
-            cjk: matches!(lang, "auto"),
+            auto: matches!(lang, "auto"),
             frame: Frame::default(),
             prompt: Prompt::Unknown,
             draft: None,
@@ -235,8 +235,8 @@ impl Preview {
     fn supported(&self, c: char) -> bool {
         matches!(c, ' '..='~')
             || (self.korean && matches!(c, 'ㄱ'..='ㅣ' | '가'..='힣'))
-            || (self.cjk
-                && matches!(
+            || (self.auto
+                && (matches!(
                     c,
                     '\u{3041}'..='\u{3096}'
                         | '\u{30A1}'..='\u{30FA}'
@@ -257,7 +257,47 @@ impl Preview {
                         | '，'
                         | '：'
                         | '；'
-                ))
+                        | '¡'
+                        | '«'
+                        | '»'
+                        | '¿'
+                        | '’'
+                        | 'Ё'
+                        | 'Є'
+                        | 'І'
+                        | 'Ї'
+                        | 'А'..='я'
+                        | 'ё'
+                        | 'є'
+                        | 'і'
+                        | 'ї'
+                        | 'Ґ'
+                        | 'ґ'
+                        | '\u{0E01}'..='\u{0E3A}'
+                        | '\u{0E3F}'..='\u{0E5B}'
+                ) || latin(c)
+                    || greek(c)
+                    || combining(c)))
+    }
+
+    fn allowed(&self, text: &str) -> bool {
+        let mut base = '\0';
+        let mut marks = 0;
+        for c in text.chars() {
+            if !self.supported(c) {
+                return false;
+            }
+            if combining(c) {
+                if marks >= 3 || !attach(base, c) {
+                    return false;
+                }
+                marks += 1;
+            } else {
+                base = c;
+                marks = 0;
+            }
+        }
+        true
     }
 
     pub fn synchronizing(&self) -> bool {
@@ -322,7 +362,7 @@ impl Preview {
         if !matches!(self.frame.control, Control::Text) || self.frame.sync || s.hide_cursor() {
             return out;
         }
-        let Some(current) = self.agent.prompt(s, |c| self.supported(c)) else {
+        let Some(current) = self.agent.prompt(s, |t| self.allowed(t)) else {
             self.block();
             return out;
         };
@@ -516,6 +556,87 @@ impl Preview {
         self.lines = lines;
         None
     }
+}
+
+pub(super) fn combining(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{0303}'
+            | '\u{0306}'
+            | '\u{0308}'
+            | '\u{0309}'
+            | '\u{031B}'
+            | '\u{0323}'
+            | '\u{0327}'
+            | '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+fn latin(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            'À'..='Ö'
+                | 'Ø'..='ö'
+                | 'ø'..='ÿ'
+                | 'Œ'
+                | 'œ'
+                | 'ẞ'
+                | 'Ă'
+                | 'ă'
+                | 'Đ'
+                | 'đ'
+                | 'Ĩ'
+                | 'ĩ'
+                | 'Ũ'
+                | 'ũ'
+                | 'Ÿ'
+                | 'Ơ'
+                | 'ơ'
+                | 'Ư'
+                | 'ư'
+                | '\u{1EA0}'..='\u{1EF9}'
+        )
+}
+
+fn greek(c: char) -> bool {
+    matches!(c, 'Ά' | 'Έ'..='Ί' | 'Ό' | 'Ύ'..='Ρ' | 'Σ'..='ώ')
+}
+
+pub(super) fn attach(base: char, mark: char) -> bool {
+    if matches!(
+        mark,
+        '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+    ) {
+        return matches!(base, '\u{0E01}'..='\u{0E2E}');
+    }
+    match mark {
+        '\u{0301}' | '\u{0308}' => {
+            latin(base)
+                || greek(base)
+                || (mark == '\u{0308}' && matches!(base, 'Е' | 'е' | 'І' | 'і'))
+        }
+        '\u{0300}'..='\u{0303}'
+        | '\u{0306}'
+        | '\u{0309}'
+        | '\u{031B}'
+        | '\u{0323}'
+        | '\u{0327}' => latin(base) || (mark == '\u{0306}' && matches!(base, 'И' | 'и')),
+        _ => false,
+    }
+}
+
+pub(super) fn cluster(s: &str, end: usize) -> usize {
+    let mut chars = s[..end].char_indices().rev();
+    let Some((mut i, c)) = chars.next() else {
+        return 0;
+    };
+    if combining(c) {
+        i = chars.find(|(_, ch)| !combining(*ch)).map_or(0, |(j, _)| j);
+    }
+    i
 }
 
 #[cfg(test)]

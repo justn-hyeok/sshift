@@ -1,3 +1,4 @@
+use super::reconcile::edit;
 use super::Preview;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -76,9 +77,20 @@ impl Preview {
         if !text.chars().all(|c| c == '\x7f' || self.supported(c)) {
             return self.clear();
         }
-
         if self.pending.keys.chars().count() + text.chars().count() > 256 {
             return self.block();
+        }
+        if text.chars().any(super::combining) {
+            let mut line = self
+                .draft
+                .as_ref()
+                .map(|d| d.text.clone())
+                .unwrap_or_default();
+            if !self.pending.keys.chars().all(|c| edit(&mut line, c))
+                || !text.chars().all(|c| edit(&mut line, c))
+            {
+                return self.clear();
+            }
         }
         if submit
             && text.is_empty()

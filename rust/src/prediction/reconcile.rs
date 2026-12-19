@@ -1,8 +1,23 @@
+use super::{attach, cluster, combining};
 use crate::agents::Draft;
 
 pub(super) fn edit(s: &mut String, c: char) -> bool {
     if c == '\x7f' {
-        s.pop().is_some()
+        if s.is_empty() {
+            return false;
+        }
+        s.truncate(cluster(s, s.len()));
+        true
+    } else if combining(c) {
+        let marks = s.chars().rev().take_while(|ch| combining(*ch)).count();
+        let Some(base) = s.chars().rev().find(|ch| !combining(*ch)) else {
+            return false;
+        };
+        if marks >= 3 || !attach(base, c) {
+            return false;
+        }
+        s.push(c);
+        true
     } else {
         s.push(c);
         true

@@ -1,4 +1,4 @@
-use super::{reconcile::edit, Preview};
+use super::{cluster, combining, reconcile::edit, Preview};
 use crate::{
     agents::{cells, Agent},
     security::sensitive,
@@ -54,7 +54,7 @@ impl Preview {
             out.extend(self.paint_gesture());
             return out;
         }
-        let incremental = append.is_some()
+        let incremental = append.is_some_and(|t| !t.chars().next().is_some_and(combining))
             && !self.restore.is_empty()
             && !self.pending.keys.contains('\x7f')
             && self.gesture_until.is_none();
@@ -349,7 +349,7 @@ impl Preview {
             }
             for c in line.chars() {
                 let n = c.width().unwrap_or(0);
-                if width + n + 3 >= usize::from(cols) {
+                if n > 0 && width + n + 3 >= usize::from(cols) {
                     row += 1;
                     if row >= rows
                         || !cells(s, row, 0, cols)
@@ -381,16 +381,21 @@ impl Preview {
             .take_while(|(a, b)| a == b)
             .map(|(c, _)| c.len_utf8())
             .sum();
-        let col = line[..common].width() + 2;
+        let start = if line[common..].chars().next().is_some_and(combining) {
+            cluster(&line, common)
+        } else {
+            common
+        };
+        let col = line[..start].width() + 2;
         let old = if d.text.is_empty() {
             &d.hint
         } else {
-            &d.text[common..]
+            &d.text[start..]
         };
         let new = if line.is_empty() {
             &self.hint
         } else {
-            &line[common..]
+            &line[start..]
         };
         let bg = s
             .cell(d.row, col as u16)

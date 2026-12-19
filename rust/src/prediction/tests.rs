@@ -152,6 +152,54 @@ fn wrapped_line_and_language() {
 }
 
 #[test]
+fn combining_marks_cancel_wrap_and_delete() {
+    for (base, marks) in [("ก", "\u{0e34}\u{0e49}"), ("e", "\u{0302}\u{0301}")] {
+        let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+        let mut display = Parser::new(10, 80, 0);
+        display.process(&p.screen(&prompt("codex", "")));
+        display.process(&p.key(base.as_bytes()));
+        display.process(&p.screen(&prompt("codex", base)));
+        let before = display.screen().contents();
+        let cursor = display.screen().cursor_position();
+        display.process(&p.key(marks.as_bytes()));
+        assert!(display.screen().contents().contains(base), "{base}");
+        display.process(&p.clear());
+        assert_eq!(display.screen().contents(), before);
+        assert_eq!(display.screen().cursor_position(), cursor);
+    }
+
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 40);
+    let mut display = Parser::new(10, 40, 0);
+    let start = "a".repeat(36);
+    display.process(&p.screen(&prompt("codex", &start)));
+    let before = display.screen().contents();
+    let cursor = display.screen().cursor_position();
+    display.process(&p.key("กิ้".as_bytes()));
+    let shown = display.screen().contents();
+    assert!(
+        shown.contains("  กิ้") || !(shown.contains('\u{0e34}') || shown.contains('\u{0e49}')),
+        "{shown}"
+    );
+    display.process(&p.clear());
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+
+    for cluster in ["กิ้", "e\u{0302}\u{0301}"] {
+        let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+        let mut display = Parser::new(10, 80, 0);
+        display.process(&p.screen(&prompt("codex", "")));
+        display.process(&p.key(cluster.as_bytes()));
+        display.process(&p.key(b"\x7f"));
+        let chars: Vec<char> = display.screen().contents().chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            if matches!(c, '\u{0e34}' | '\u{0e49}' | '\u{0302}' | '\u{0301}') {
+                assert!(i > 0 && !chars[i - 1].is_whitespace(), "{cluster}");
+            }
+        }
+    }
+}
+
+#[test]
 fn wrap_restore_and_partial_echo() {
     for agent in ["codex", "claude", "agy"] {
         let mut p = Preview::new(Agent::named(agent).unwrap(), "auto", 10, 40);
@@ -687,6 +735,82 @@ fn mismatched_and_blocked_remote_never_show_stale_or_secret() {
         !before.contains("ROW0004") && !before.contains("ROW0005"),
         "{before}"
     );
+}
+
+#[test]
+fn auto_previews_extended_scripts_and_rejects_marks_and_bidi() {
+    let samples = [
+        "français",
+        "Straße",
+        "¿Qué?",
+        "ação",
+        "Привет",
+        "Україна",
+        "κόσμος",
+        "tiếng Việt",
+        "สวัสดี",
+        "กิ้",
+        "e\u{0302}\u{0301}",
+    ];
+    for agent in ["codex", "claude", "agy"] {
+        for sample in samples {
+            let mut p = Preview::new(Agent::named(agent).unwrap(), "auto", 10, 80);
+            let mut display = Parser::new(10, 80, 0);
+            display.process(&p.screen(&prompt(agent, "")));
+            for b in sample.as_bytes() {
+                display.process(&p.key(&[*b]));
+            }
+            let end = 2 + sample.width() as u16;
+            assert_eq!(
+                cells(display.screen(), 3, 2, end),
+                sample,
+                "{agent} {sample}"
+            );
+            assert_eq!(
+                display.screen().cursor_position(),
+                (3, end),
+                "{agent} {sample}"
+            );
+            let echo = prompt(agent, sample);
+            display.process(&p.screen(&echo[..echo.len() / 2]));
+            assert!(
+                display.screen().contents().matches(sample).count() <= 1,
+                "{agent} {sample}"
+            );
+            display.process(&p.screen(&echo[echo.len() / 2..]));
+            assert_eq!(
+                cells(display.screen(), 3, 2, end),
+                sample,
+                "{agent} {sample}"
+            );
+            assert_eq!(
+                display.screen().contents().matches(sample).count(),
+                1,
+                "{agent} {sample}"
+            );
+            assert_eq!(
+                display.screen().cursor_position(),
+                (3, end),
+                "{agent} {sample}"
+            );
+        }
+    }
+    for bad in [
+        "\u{0e48}",
+        "\u{0301}",
+        "\u{202e}",
+        "a\u{200e}b",
+        "a\u{2066}b",
+    ] {
+        let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+        p.screen(&prompt("codex", ""));
+        assert!(p.key(bad.as_bytes()).is_empty(), "{bad:?}");
+    }
+    for lang in ["en", "ko"] {
+        let mut p = Preview::new(Agent::named("codex").unwrap(), lang, 10, 80);
+        p.screen(&prompt("codex", ""));
+        assert!(p.key("Привет".as_bytes()).is_empty(), "{lang}");
+    }
 }
 
 #[test]
