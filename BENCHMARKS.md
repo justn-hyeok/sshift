@@ -6,9 +6,31 @@
 
 ## CJK benchmarks
 
-**CJK (Korean / Japanese / Chinese)** · v0.2.2 previews committed Hangul locally. In this test, Japanese kana, Han characters, and punctuation appeared with the remote echo. All 65 inputs per connection reached the peer byte for byte. IME composition, conversion, and candidate selection are excluded.
+**CJK (Korean / Japanese / Chinese)** · The unreleased Rust build previewed all 48 measured inputs across 12 supported samples before the remote echo. The decomposed kana sample waited for the echo. Each connection delivered all 65 inputs byte for byte, including warm-ups. Timing starts after IME composition, conversion and candidate selection.
 
-### Herdr에서 확정 문자별 응답 시간
+### Herdr 개발판과 v0.2.2 비교
+
+같은 SSH 경로에서 v0.2.2와 Rust 개발판을 차례로 실행했다. 각 빌드에서 문자별로 한 번 예열하고 네 번 측정했다. 아래는 중앙값이다. 첫 표시는 미리보기가 있으면 로컬 출력, 없으면 원격 확인 시점이다. 개발판의 원격 확인 시간은 별도로 표시했다.
+
+| 확정 입력 | v0.2.2 첫 표시 (ms) | 개발판 첫 표시 (ms) | 개발판 미리보기 횟수 | 개발판 원격 확인 (ms) |
+|---|---:|---:|---:|---:|
+| `한` | 0.143 | 0.258 | 4/4 | 409.799 |
+| `あ` | 400.740 | 0.147 | 4/4 | 409.884 |
+| `ア` | 415.448 | 0.155 | 4/4 | 421.417 |
+| `漢` | 420.693 | 0.124 | 4/4 | 420.390 |
+| `你` | 406.314 | 0.102 | 4/4 | 420.327 |
+| `好` | 406.750 | 0.087 | 4/4 | 439.930 |
+| `汉` | 414.258 | 0.161 | 4/4 | 409.696 |
+| `語` | 411.609 | 0.074 | 4/4 | 409.238 |
+| `。` | 407.254 | 0.116 | 4/4 | 410.115 |
+| `、` | 407.946 | 0.111 | 4/4 | 410.442 |
+| `ｶ` | 406.013 | 0.104 | 4/4 | 414.305 |
+| `が` | 406.605 | 0.126 | 4/4 | 431.573 |
+| `か+U+3099` | 404.431 | 410.328 | 0/4 | 410.328 |
+
+개발판 측정 중에 릴레이 부하 시험도 실행했다. 한글 미리보기는 0.083~1.263ms였다. 표본 수가 적고 시스템 부하가 달라 한글의 속도 차이로 성능 변화를 판단하기 어렵다. 분리된 탁점이 포함된 입력은 미리보기를 생략한다. 물리 화면에 픽셀이 나타나는 시간은 측정하지 않았다.
+
+### v0.2.2와 OpenSSH의 별도 측정
 
 v0.2.2 플러그인 ZIP에 포함된 실행 파일과 OpenSSH로 각각 한 번씩 연결했다. 아래 값은 문자별 1회 예열 후 4회 측정한 중앙값이다. 표의 대시(—)는 원격 확인 전까지 로컬 미리보기가 한 번도 없었다는 뜻이다.
 
@@ -42,7 +64,7 @@ v0.2.2 플러그인 ZIP에 포함된 실행 파일과 OpenSSH로 각각 한 번�
 
 실제 터미널과 글꼴에 따라 표시가 달라질 수 있다. 이 검사는 로컬 미리보기가 없는 문자도 포함한다.
 
-### 독립 실행형과 Mosh의 첫 출력 비교
+### v0.2.2 독립 실행형과 Mosh의 첫 출력 비교
 
 아래 표는 가상 터미널(PTY)에서 입력한 문자가 처음 나온 시간의 중앙값이다. 미리보기가 없으면 원격 응답까지 기다린 시간이 포함된다.
 

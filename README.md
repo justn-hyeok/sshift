@@ -9,7 +9,7 @@ The remote app receives your original input. Its next screen update replaces the
 
 In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean syllable was **0.147ms**. The remote acknowledgement took **373.233ms** on the same connection setup.
 
-[CJK benchmarks](BENCHMARKS.md#cjk-benchmarks) · v0.2.2 previews committed Hangul locally. Japanese and Chinese samples appeared with the remote echo. The test excludes IME composition and candidate selection.
+[CJK benchmarks](BENCHMARKS.md#cjk-benchmarks) · The unreleased Rust client previews committed Korean, Japanese and Chinese text locally. The v0.2.2 downloads preview Hangul only among these scripts.
 
 **Previews are off by default.** Keep them off for passwords, tokens, and verification codes. Prompt detection is still under active development.
 
@@ -87,9 +87,9 @@ To try a locally installed CLI without SSH, run `sshift --predict --local -- cod
 
 - `en` predicts printable ASCII.
 - `ko` predicts ASCII, committed Korean syllables and compatibility jamo.
-- `auto` defaults to the same mixed alphabet as `ko`. ASCII takes the single-cell path.
+- `auto` is the default. In the Rust client on `main`, it adds hiragana, katakana, common Han characters and selected punctuation to `ko`. Herdr uses this mode. The v0.2.2 release uses the same character set as `ko`.
 
-Your OS handles composition and keyboard switching. The relay forwards original
+Your OS handles composition and candidate selection. Precomposed `が` can appear locally. A decomposed sequence such as `か` plus U+3099 waits for remote echo. The relay forwards original
 input bytes even when a preview is unavailable. Prediction depends on the CLI
 version, terminal layout and prompt wording. It can fall back to remote echo,
 particularly during partial repaints, edits inside a line or unsupported text.
@@ -106,7 +106,7 @@ sshift --no-predict my-host -- codex
 ```
 
 With prediction enabled, sshift checks visible terminal text for common
-English and Korean credential prompts. It suppresses new previews during
+English and Korean credential prompts. The Rust client on `main` also checks for common Japanese and Chinese prompts. It suppresses new previews during
 incomplete screen updates. A matching label in ordinary conversation can
 also suppress previews.
 

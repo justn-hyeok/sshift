@@ -119,6 +119,7 @@ pub(crate) struct Preview {
     parser: Parser,
     agent: Agent,
     korean: bool,
+    cjk: bool,
     frame: Frame,
     prompt: Prompt,
     draft: Option<Draft>,
@@ -147,6 +148,7 @@ impl Preview {
             parser: Parser::new(rows.max(1), cols.max(1), 0),
             agent,
             korean: matches!(lang, "ko" | "auto"),
+            cjk: matches!(lang, "auto"),
             frame: Frame::default(),
             prompt: Prompt::Unknown,
             draft: None,
@@ -231,7 +233,31 @@ impl Preview {
     }
 
     fn supported(&self, c: char) -> bool {
-        matches!(c, ' '..='~') || (self.korean && matches!(c, 'ㄱ'..='ㅣ' | '가'..='힣'))
+        matches!(c, ' '..='~')
+            || (self.korean && matches!(c, 'ㄱ'..='ㅣ' | '가'..='힣'))
+            || (self.cjk
+                && matches!(
+                    c,
+                    '\u{3041}'..='\u{3096}'
+                        | '\u{30A1}'..='\u{30FA}'
+                        | 'ー'
+                        | '・'
+                        | '\u{FF61}'..='\u{FF9D}'
+                        | '\u{3400}'..='\u{4DBF}'
+                        | '\u{4E00}'..='\u{9FFF}'
+                        | '。'
+                        | '、'
+                        | '々'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '！'
+                        | '？'
+                        | '，'
+                        | '：'
+                        | '；'
+                ))
     }
 
     pub fn synchronizing(&self) -> bool {

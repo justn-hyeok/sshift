@@ -159,20 +159,26 @@ pub(crate) fn sensitive(line: &str) -> bool {
         r"(?:access|secret|private)[ _-]*key|secret|one[ -]*time(?:[ -]*code)?|",
         r"(?:verification|authentication|security|recovery|backup|login|device|confirmation)[ -]*code)|",
         r"비밀\s*번호|패스키|패스워드|암호|토큰|핀\s*번호|(?:인증|보안|일회용)\s*(?:번호|코드|문자)|",
-        r"(?:API|비밀|개인)\s*키"
+        r"(?:API|비밀|개인)\s*키|",
+        r"パスワード|パス(?:キー|フレーズ|コード)|暗証\s*番号|トークン|ワンタイム(?:\s*(?:パスワード|コード))?|",
+        r"(?:認証|確認|検証|セキュリティ)\s*コード|(?:API|秘密)\s*(?:キー|鍵)|",
+        r"密[码碼]|口令|令牌|(?:验证|驗證|确认|確認|认证|認證|校验|校驗|安全|动态|動態)\s*[码碼]|",
+        r"(?:API\s*)?(?:密钥|金鑰)|私[钥鑰]"
     )).unwrap()
     });
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:enter|type|paste|provide|input|confirm|verify)\b").unwrap()
+        Regex::new(r"(?i)\b(?:enter|type|paste|provide|input|confirm|verify)\b|输入|輸入").unwrap()
     });
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:(?:access|secret|personal access|auth|security|login|user|your)[ _-]*)?$",
+            r"(?i)^(?:[›❯>]\s*)?(?:(?:access|secret|personal access|auth|security|login|user|your)[ _-]*)?$",
         )
         .unwrap()
     });
-    static SUFFIX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^([:：=]|(?:을|를)?\s*입력|for\b.*[:：])").unwrap());
+    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^([:：=]|(?:을|를)?\s*입력|(?:を|に)?\s*入力|输入|輸入|for\b.*[:：])")
+            .unwrap()
+    });
     let line = line.trim();
     WORD.find_iter(line).any(|m| {
         let before = &line[..m.start()];
@@ -221,5 +227,45 @@ mod tests {
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(permitted(Some(&path)), "private grant rejected after reset");
+    }
+
+    #[test]
+    fn sensitive_blocks_japanese_and_chinese_prompts() {
+        for line in [
+            "密码:",
+            "密碼:",
+            "パスワード:",
+            "密码",
+            "密碼",
+            "パスワード",
+            "请输入密码",
+            "請輸入密碼",
+            "パスワードを入力してください",
+            "› 密碼",
+            "令牌:",
+            "トークン:",
+            "验证码:",
+            "驗證碼:",
+            "認証コード:",
+            "API密钥:",
+            "API金鑰:",
+            "APIキー:",
+        ] {
+            assert!(sensitive(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn sensitive_allows_normal_cjk_text() {
+        for line in [
+            "今日はいい天気です",
+            "请帮我写一个排序函数",
+            "請幫我寫一個排序函式",
+            "密码学入门",
+            "トークンを更新する関数",
+            "讨论令牌刷新逻辑",
+        ] {
+            assert!(!sensitive(line), "{line}");
+        }
     }
 }

@@ -688,3 +688,43 @@ fn mismatched_and_blocked_remote_never_show_stale_or_secret() {
         "{before}"
     );
 }
+
+#[test]
+fn fragmented_cjk_preview_echo_and_language() {
+    let mixed = "あア漢你體。ｶが";
+    let end = 2 + mixed.width() as u16;
+    for agent in ["codex", "claude", "agy"] {
+        let mut p = Preview::new(Agent::named(agent).unwrap(), "auto", 10, 80);
+        let mut display = Parser::new(10, 80, 0);
+        display.process(&p.screen(&prompt(agent, "")));
+        for b in mixed.as_bytes() {
+            display.process(&p.key(&[*b]));
+        }
+        assert_eq!(cells(display.screen(), 3, 2, end), mixed, "{agent}");
+        assert_eq!(display.screen().cursor_position(), (3, end), "{agent}");
+        let echo = prompt(agent, mixed);
+        display.process(&p.screen(&echo[..echo.len() / 2]));
+        assert!(
+            display.screen().contents().matches(mixed).count() <= 1,
+            "{agent}"
+        );
+        display.process(&p.screen(&echo[echo.len() / 2..]));
+        assert_eq!(cells(display.screen(), 3, 2, end), mixed, "{agent}");
+        assert_eq!(
+            display.screen().contents().matches(mixed).count(),
+            1,
+            "{agent}"
+        );
+        assert_eq!(display.screen().cursor_position(), (3, end), "{agent}");
+    }
+    for lang in ["en", "ko"] {
+        let mut p = Preview::new(Agent::named("codex").unwrap(), lang, 10, 80);
+        p.screen(&prompt("codex", ""));
+        assert!(p.key("你".as_bytes()).is_empty(), "{lang}");
+    }
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    p.screen(&prompt("codex", ""));
+    assert!(p.key("\u{3099}".as_bytes()).is_empty());
+    p.screen(&prompt("codex", ""));
+    assert!(p.key("か\u{3099}".as_bytes()).is_empty());
+}
