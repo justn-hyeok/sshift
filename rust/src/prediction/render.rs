@@ -3,6 +3,7 @@ use crate::{
     agents::{cells, Agent},
     security::sensitive,
 };
+use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::Color;
 
@@ -15,6 +16,312 @@ fn background(color: Color) -> String {
 }
 
 impl Preview {
+    fn restore_rows(&self, start: u16, end: u16) -> Vec<u8> {
+        let s = self.parser.screen();
+        let (_, cols) = s.size();
+        let mut restore = Vec::new();
+        for (r, bytes) in (start..=end).zip(s.rows_formatted(0, cols).skip(start.into())) {
+            restore.extend(format!("\x1b[{};1H\x1b[m\x1b[2K", r + 1).bytes());
+            restore.extend(bytes);
+        }
+        restore.extend(s.attributes_formatted());
+        restore.extend(
+            format!(
+                "\x1b[{};{}H",
+                s.cursor_position().0 + 1,
+                s.cursor_position().1 + 1
+            )
+            .bytes(),
+        );
+        restore
+    }
+
+    fn prepend_restore(&mut self, start: u16, end: u16) {
+        let mut undo = self.restore_rows(start, end);
+        undo.extend(std::mem::take(&mut self.restore));
+        self.restore = undo;
+    }
+
+    pub(super) fn show(&mut self, append: Option<&str>) -> Vec<u8> {
+        if append.is_none() && self.pending.keys.is_empty() {
+            let consecutive =
+                self.painted_scroll.is_some() && self.click.is_none() && self.nudge.is_none();
+            if consecutive {
+                return self.paint_gesture();
+            }
+            let mut out = std::mem::take(&mut self.restore);
+            self.painted_scroll = None;
+            out.extend(self.paint_gesture());
+            return out;
+        }
+        let incremental = append.is_some()
+            && !self.restore.is_empty()
+            && !self.pending.keys.contains('\x7f')
+            && self.gesture_until.is_none();
+        let mut out = if incremental {
+            self.draw(append)
+        } else {
+            let mut out = std::mem::take(&mut self.restore);
+            out.extend(self.draw(None));
+            out
+        };
+        out.extend(self.paint_gesture());
+        out
+    }
+
+    pub(super) fn note_mouse(&mut self, data: &[u8]) -> bool {
+        static SGR: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+            regex::bytes::Regex::new(r"(?-u)\x1b\[<([0-9]+);([0-9]+);([0-9]+)([Mm])").unwrap()
+        });
+        let mut changed = false;
+        for cap in SGR.captures_iter(data) {
+            let btn: u16 = std::str::from_utf8(&cap[1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(u16::MAX);
+            let col: u16 = std::str::from_utf8(&cap[2])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let row: u16 = std::str::from_utf8(&cap[3])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let press = cap[4][0] == b'M';
+            if col == 0 || row == 0 {
+                continue;
+            }
+            let (x, y) = (col - 1, row - 1);
+            match (btn, press) {
+                (0, true) => {
+                    self.scroll = 0;
+                    self.nudge = None;
+                    self.click = Some((y, x));
+                    changed = true;
+                }
+                (64, true) => {
+                    self.click = None;
+                    self.wheel(true, y);
+                    changed = true;
+                }
+                (65, true) => {
+                    self.click = None;
+                    self.wheel(false, y);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            self.gesture_until = Some(Instant::now() + super::GESTURE);
+        }
+        changed
+    }
+
+    fn wheel(&mut self, up: bool, row: u16) {
+        let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
+        let end = first.saturating_sub(1);
+        let (_, cols) = self.parser.screen().size();
+        let trusted = end >= 2
+            && row < end
+            && self.region.is_some_and(|(_, c, f)| c == cols && f == first)
+            && self.transcript.len() == usize::from(end);
+        if trusted {
+            let max = self.history.len() as i32;
+            let min = -(self.future.len() as i32);
+            if up {
+                if self.scroll < max {
+                    self.nudge = None;
+                    self.scroll += 1;
+                    return;
+                }
+                if self.scroll > 0 || self.painted_scroll.is_some() {
+                    self.nudge = None;
+                    return;
+                }
+            } else {
+                if self.scroll > min {
+                    self.nudge = None;
+                    self.scroll -= 1;
+                    return;
+                }
+                if self.scroll < 0 || self.painted_scroll.is_some() {
+                    self.nudge = None;
+                    return;
+                }
+            }
+        }
+        self.scroll = 0;
+        self.nudge = Some(up);
+    }
+
+    fn paint_row(paint: &mut Vec<u8>, row: u16, bytes: &[u8]) {
+        paint.extend(format!("\x1b[{};1H\x1b[m\x1b[2K", row + 1).bytes());
+        paint.extend_from_slice(bytes);
+    }
+
+    fn paint_separator_mark(
+        paint: &mut Vec<u8>,
+        cols: u16,
+        row: u16,
+        line: &str,
+        mark: &str,
+    ) -> Option<u16> {
+        let width = mark.width();
+        if width == 0 || width > usize::from(cols) {
+            return None;
+        }
+        if line.chars().all(|v| matches!(v, ' ' | '─')) {
+            let col = usize::from(cols) - width + 1;
+            paint.extend(format!("\x1b[{};{}H{mark}", row + 1, col).bytes());
+            Some(row)
+        } else {
+            None
+        }
+    }
+
+    fn scrolled_row(&self, scroll: i32, i: usize) -> Option<&[u8]> {
+        let h = self.history.len() as isize;
+        let t = self.transcript.len() as isize;
+        let f = self.future.len() as isize;
+        let idx = h - scroll as isize + i as isize;
+        if idx < 0 || idx >= h + t + f {
+            return None;
+        }
+        if idx < h {
+            self.history.get(idx as usize).map(Vec::as_slice)
+        } else if idx < h + t {
+            self.transcript.get((idx - h) as usize).map(Vec::as_slice)
+        } else {
+            self.future.get((idx - h - t) as usize).map(Vec::as_slice)
+        }
+    }
+
+    pub(super) fn overlay_cursor(&self) -> Option<(u16, u16)> {
+        let d = self.draft.as_ref()?;
+        let mut line = d.text.clone();
+        if !self.pending.keys.chars().all(|c| edit(&mut line, c)) {
+            return None;
+        }
+        let cols = self.parser.screen().size().1;
+        if line.width() + 3 >= usize::from(cols) {
+            return None;
+        }
+        Some((d.row, 2 + line.width() as u16))
+    }
+
+    pub(super) fn paint_gesture(&mut self) -> Vec<u8> {
+        if self.gesture_until.is_none()
+            && self.scroll == 0
+            && self.click.is_none()
+            && !self.submit_hint
+            && self.painted_scroll.is_none()
+        {
+            return Vec::new();
+        }
+        let (rows, cols) = self.parser.screen().size();
+        let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
+        let mut paint = Vec::new();
+        let mut top = rows;
+        let mut bottom = 0;
+        let mut capture = None;
+        let mut submit_row = None;
+        let end = first.saturating_sub(1);
+        let region = end >= 2 && self.region.is_some_and(|(_, c, f)| c == cols && f == first);
+        let wheel_only = self.click.is_none() && self.nudge.is_none();
+        if wheel_only && region && (self.scroll != 0 || self.painted_scroll.is_some()) {
+            let height = end as usize;
+            if self.transcript.len() == height {
+                let first_view = self.painted_scroll.is_none();
+                let prev = self.painted_scroll.unwrap_or(0);
+                for i in 0..height {
+                    let new = self.scrolled_row(self.scroll, i);
+                    if new == self.scrolled_row(prev, i) {
+                        continue;
+                    }
+                    let Some(row) = new else {
+                        continue;
+                    };
+                    Self::paint_row(&mut paint, i as u16, row);
+                    top = top.min(i as u16);
+                    bottom = bottom.max(i as u16);
+                }
+                self.painted_scroll = Some(self.scroll);
+                if first_view {
+                    capture = Some((0, end.saturating_sub(1)));
+                }
+            }
+        } else if let Some(up) = self.nudge {
+            self.painted_scroll = None;
+            if first > 0 {
+                let line = cells(self.parser.screen(), first - 1, 0, cols);
+                if let Some(r) = Self::paint_separator_mark(
+                    &mut paint,
+                    cols,
+                    first - 1,
+                    &line,
+                    if up { "▲" } else { "▼" },
+                ) {
+                    top = top.min(r);
+                    bottom = bottom.max(r);
+                }
+            }
+        } else if let Some((y, x)) = self.click {
+            self.painted_scroll = None;
+            let s = self.parser.screen();
+            if y < rows && x < cols && !sensitive(&cells(s, y, 0, cols)) {
+                let glyph = s
+                    .cell(y, x)
+                    .map(|c| {
+                        let t = c.contents();
+                        if t.is_empty() {
+                            " ".into()
+                        } else {
+                            t.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| " ".into());
+                if !s.cell(y, x).is_some_and(|c| c.is_wide_continuation()) {
+                    paint
+                        .extend(format!("\x1b[{};{}H\x1b[7m{glyph}\x1b[27m", y + 1, x + 1).bytes());
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+        }
+        if self.submit_hint && first > 0 {
+            let line = cells(self.parser.screen(), first - 1, 0, cols);
+            if let Some(r) = Self::paint_separator_mark(&mut paint, cols, first - 1, &line, "↵") {
+                top = top.min(r);
+                bottom = bottom.max(r);
+                submit_row = Some(r);
+            }
+        }
+        if paint.is_empty() {
+            if self.painted_scroll.is_some() || self.submit_hint {
+                return Vec::new();
+            }
+            self.drop_gesture();
+            return Vec::new();
+        }
+        paint.extend(self.parser.screen().attributes_formatted());
+        if !self.submit_hint {
+            let (y, x) = self.parser.screen().cursor_position();
+            paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
+        } else if let Some((y, x)) = self.overlay_cursor() {
+            paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
+        }
+        if let Some((top, bottom)) = capture {
+            self.prepend_restore(top, bottom);
+        } else if self.restore.is_empty() && submit_row.is_none() {
+            self.prepend_restore(top, bottom);
+        }
+        if let Some(r) = submit_row {
+            self.prepend_restore(r, r);
+        }
+        paint
+    }
+
     pub(super) fn draw(&mut self, append: Option<&str>) -> Vec<u8> {
         let Some(d) = &self.draft else {
             return Vec::new();

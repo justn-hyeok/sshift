@@ -218,9 +218,10 @@ fn relay(
         }
         if deadline.is_some_and(|t| t <= Instant::now()) {
             if let Some(v) = &mut view {
-                output.extend(v.clear());
+                output.extend(v.expire(Instant::now()));
             }
         }
+        let mut hung = false;
         for index in [2, 1] {
             let poll = &polls[index];
             if poll.revents & (POLLIN | POLLHUP | POLLERR) == 0 {
@@ -246,13 +247,20 @@ fn relay(
                 input.extend_from_slice(data);
                 if !disable.load(Ordering::SeqCst) {
                     if let Some(v) = &mut view {
+                        let empty = output.is_empty();
                         output.extend(v.key(data));
+                        if empty && !output.is_empty() && !flush(1, &mut output)? {
+                            hung = true;
+                        }
                     }
                 }
             }
         }
         if active && !input.is_empty() && polls[2].revents & POLLHUP == 0 {
             active = flush(master, &mut input)?;
+        }
+        if hung {
+            break;
         }
         if !active {
             if let Some(mut old) = view.take() {

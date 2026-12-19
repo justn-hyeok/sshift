@@ -1,27 +1,38 @@
 # sshift
 
+Under active development · [한국어 안내와 벤치마크](README.ko.md)
+
 Preview typed characters locally while Codex, Claude Code or agy runs over
 SSH. The remote CLI receives the original input. When its display catches
 up, sshift reconciles the preview with the terminal output.
 
-## Install on Apple silicon Macs (recommended)
+## Herdr plugin for Apple silicon Macs
 
-**[Download the prebuilt Rust client for macOS arm64](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.1)**.
-This is the main version of sshift. It works on its own or with Herdr.
+[Download the plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip), unzip it and double-click **sshift/Install.command**.
+The plugin bundles its own relay. Open **sshift · 입력 예측 설정** and add your SSH alias.
+The remote Mac needs Herdr Core. Previews are off by default.
+Grant **15분 허용** for 15 minutes or **닫을 때까지 허용** for the current attachment.
+Revoke access before entering credentials. Local speed logs record timing and byte counts by default.
+See [updates, privacy and removal](rust/README.md) for details.
+
+## Standalone CLI for Apple silicon Macs
+
+**[Download the prebuilt Rust client for macOS arm64](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.2)**.
+This archive includes the standalone CLI and a Herdr mod that uses it. Install only one package.
 You don't need a Rust toolchain.
 
 On Linux, use the [standalone Python prototype](#python-prototype-for-linux).
 Both versions install the `sshift` command, so install only one per environment.
 
-Save the [archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.1/sshift-0.2.1-macos-arm64.tar.gz)
-and its [SHA-256 checksum](https://github.com/justn-hyeok/sshift/releases/download/v0.2.1/sshift-0.2.1-macos-arm64.tar.gz.sha256)
+Save the [archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz)
+and its [SHA-256 checksum](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz.sha256)
 in the same folder. Open a terminal there and run the following commands
 for a fresh installation.
 
 ```sh
-shasum -a 256 -c sshift-0.2.1-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.1-macos-arm64.tar.gz &&
-  cd sshift-0.2.1-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.2-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.2-macos-arm64.tar.gz &&
+  cd sshift-0.2.2-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -46,7 +57,7 @@ The Python prototype is a standalone CLI for Linux and macOS. It has no
 Herdr integration. It requires Python 3.11+, Git, pipx and OpenSSH.
 
 ```sh
-pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.1'
+pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.2'
 sshift --help
 ```
 

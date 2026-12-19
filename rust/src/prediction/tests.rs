@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 fn prompt(agent: &str, text: &str) -> Vec<u8> {
@@ -116,7 +116,8 @@ fn append_and_sparse_submit() {
     p.screen(&prompt("codex", "a"));
     p.key(b"b");
     assert_eq!(p.key(b"c"), b"c");
-    assert!(p.key(b"\r").is_empty());
+    let submit = p.key(b"\r");
+    assert!(submit.windows("↵".len()).any(|w| w == "↵".as_bytes()));
     p.screen(b"\x1b[4;3H\x1b[K");
     assert!(!p.key(b"d").is_empty());
 }
@@ -270,6 +271,103 @@ fn empty_enter_without_echo_keeps_preview() {
 }
 
 #[test]
+fn typing_continues_during_safe_partial_redraw() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    display.process(&p.key(b"ab"));
+    display.process(&p.screen(b"\x1b[?2026h"));
+    assert!(p.key(b"c").is_empty(), "preview during synchronized update");
+    display.process(&p.screen(b"\x1b["));
+    assert!(p.key(b"d").is_empty(), "preview during unfinished escape");
+    display.process(&p.screen(b"?25l"));
+    assert!(p.key(b"x").is_empty(), "preview while cursor hidden");
+    display.process(&p.screen(b"\x1b[?25h"));
+    display.process(&p.screen(&prompt("codex", "")));
+    let painted = p.key(b"z");
+    assert!(!painted.is_empty());
+    display.process(&painted);
+    assert!(display.screen().contents().contains("z"));
+    assert!(!display.screen().contents().contains("abcdx"));
+    assert!(!display.screen().contents().contains("cz"));
+}
+
+#[test]
+fn sgr_click_and_wheel_restore_without_faking_history() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    let before = display.screen().contents();
+    let cursor = display.screen().cursor_position();
+    let click = p.key(b"\x1b[<0;3;4M");
+    assert!(!click.is_empty());
+    assert!(click.windows(4).any(|w| w == b"\x1b[7m"));
+    display.process(&click);
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+
+    let wheel = p.key(b"\x1b[<64;2;2M");
+    assert!(!wheel.is_empty());
+    assert!(
+        wheel.windows("▲".len()).any(|w| w == "▲".as_bytes())
+            || wheel.windows("▼".len()).any(|w| w == "▼".as_bytes())
+            || std::str::from_utf8(&wheel).unwrap_or("").contains("▲")
+    );
+    display.process(&wheel);
+    let restored = p.expire(Instant::now() + Duration::from_secs(1));
+    display.process(&restored);
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+    assert!(p.key(b"\x1b[<35;4;5M").is_empty());
+    display.process(&p.key(b"ab"));
+    assert!(p.key(b"\x1b[<0;3;4M").is_empty());
+    assert!(p.key(b"\x1b[<64;1;1M").is_empty());
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert!(display.screen().contents().contains("ab"));
+}
+
+#[test]
+fn click_then_typing_survives_gesture_expiry() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    display.process(&p.key(b"\x1b[<0;3;4M"));
+    let typed = p.key(b"ab");
+    assert!(typed.windows(2).any(|w| w == b"ab") || typed.ends_with(b"b"));
+    display.process(&typed);
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert!(display.screen().contents().contains("ab"));
+}
+
+#[test]
+fn trusted_scroll_uses_history_and_does_not_leak_after_block() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    let frame = |a: &str, b: &str| {
+        format!(
+            "\x1b[?2026h\x1b[2J\x1b[1;1H{a}\x1b[2;1H{b}\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+        )
+        .into_bytes()
+    };
+    display.process(&p.screen(&frame("AAAA", "BBBB")));
+    display.process(&p.screen(&frame("BBBB", "CCCC")));
+    let before = display.screen().contents();
+    assert!(before.contains("────────"));
+    let painted = p.key(b"\x1b[<64;1;1M");
+    display.process(&painted);
+    let shown = display.screen().contents();
+    assert!(shown.contains("AAAA"), "{}", shown);
+    assert!(shown.contains("────────"));
+    assert!(!shown.contains("› AAAA"));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), before);
+    p.screen(b"\x1b[2;1HPIN:\x1b[4;3H");
+    assert!(p.key(b"\x1b[<64;1;1M").is_empty());
+    assert!(p.key(b"\x1b[<0;3;4M").is_empty());
+}
+
+#[test]
 fn stale_composer_cannot_rearm_preview() {
     for (agent, marker) in [("codex", "›"), ("claude", "❯"), ("agy", ">")] {
         for change in ["\x1b[2;1HPIN:\x1b[4;3H", "\x1b[8;1Hdialog", "\x1b[?25l"] {
@@ -286,4 +384,307 @@ fn stale_composer_cannot_rearm_preview() {
             assert!(!p.key(b"y").is_empty(), "{agent}: did not recover");
         }
     }
+}
+
+fn transcript_frame(a: &str, b: &str) -> Vec<u8> {
+    format!(
+        "\x1b[?2026h\x1b[2J\x1b[1;1H{a}\x1b[2;1H{b}\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn scroll_preview_handles_split_ack_precedence_and_resize() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    for (a, b) in [("AB", "BC"), ("BC", "CD"), ("CD", "DE"), ("DE", "EF")] {
+        display.process(&p.screen(&transcript_frame(a, b)));
+    }
+    let cursor = display.screen().cursor_position();
+    for _ in 0..3 {
+        display.process(&p.key(b"\x1b[<64;1;1M"));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "AB");
+    let frame = transcript_frame("CD", "DE");
+    for part in frame.chunks(10) {
+        display.process(&p.screen(part));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "AB");
+    display.process(&p.screen(&frame));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "AB");
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "CD");
+    assert_eq!(display.screen().cursor_position(), cursor);
+
+    display.process(&p.screen(&transcript_frame("BC", "CD")));
+    for _ in 0..2 {
+        display.process(&p.key(b"\x1b[<65;1;1M"));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    for part in frame.chunks(10) {
+        display.process(&p.screen(part));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    display.process(&p.screen(&transcript_frame("BC", "CD")));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "BC");
+
+    for _ in 0..2 {
+        display.process(&p.key(b"\x1b[<65;1;1M"));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    p.resize(10, 40);
+    assert!(p.expire(Instant::now() + Duration::from_secs(1)).is_empty());
+}
+
+fn row_clears(bytes: &[u8]) -> usize {
+    bytes.windows(4).filter(|w| w == b"\x1b[2K").count()
+}
+
+#[test]
+fn nonempty_enter_hint_keeps_korean_pending_and_restores() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    display.process(&p.key("한".as_bytes()));
+    let typed = display.screen().cursor_position();
+    let enter = p.key(b"\r");
+    assert!(enter.windows("↵".len()).any(|w| w == "↵".as_bytes()));
+    display.process(&enter);
+    assert!(display.screen().contents().contains("한"));
+    assert_eq!(display.screen().cursor_position(), typed);
+    display.process(&p.expire(Instant::now() + Duration::from_millis(700)));
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    display.process(&p.key("한".as_bytes()));
+    let together = p.key("가\r".as_bytes());
+    assert!(together.windows("↵".len()).any(|w| w == "↵".as_bytes()));
+    display.process(&together);
+    let shown = display.screen().contents();
+    assert!(shown.contains("한가"), "{shown}");
+    assert!(shown.contains("↵"), "{shown}");
+    assert!(!shown.contains("✓"));
+    let cursor = display.screen().cursor_position();
+    display.process(&p.expire(Instant::now() + Duration::from_millis(700)));
+    let after = display.screen().contents();
+    assert!(after.contains("한가"), "{after}");
+    assert!(!after.contains("↵"), "{after}");
+    assert_eq!(display.screen().cursor_position(), cursor);
+}
+
+#[test]
+fn wrapped_korean_enter_keeps_preview_and_cursor() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 40);
+    let mut display = Parser::new(10, 40, 0);
+    display.process(&p.screen(&prompt("codex", &"a".repeat(35))));
+    display.process(&p.key("한".as_bytes()));
+    let text = display.screen().contents();
+    let cursor = display.screen().cursor_position();
+    assert!(text.contains("  한"), "{text}");
+    let enter = p.key(b"\r");
+    assert!(
+        !enter.windows("↵".len()).any(|w| w == "↵".as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&enter)
+    );
+    display.process(&enter);
+    assert_eq!(display.screen().contents(), text);
+    assert_eq!(display.screen().cursor_position(), cursor);
+    assert!(p.key(b"z").is_empty());
+}
+
+#[test]
+fn enter_hint_restores_before_remote_and_keeps_empty_or_hidden_silent() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    assert!(p.key(b"\r").is_empty());
+    display.process(&p.key(b"ab"));
+    let hint = p.key(b"\r");
+    assert!(hint.windows("↵".len()).any(|w| w == "↵".as_bytes()));
+    display.process(&hint);
+    let before_remote = display.screen().contents();
+    assert!(before_remote.contains("ab"));
+    let restored = p.screen(&prompt("codex", ""));
+    display.process(&restored);
+    assert!(!display.screen().contents().contains("↵"));
+
+    p.screen(&prompt("codex", ""));
+    p.key(b"x");
+    p.screen(b"\x1b[?25l");
+    assert!(!p.key(b"\r").windows("↵".len()).any(|w| w == "↵".as_bytes()));
+    p.screen(&prompt("codex", ""));
+    p.screen(b"\x1b[1;1HPIN:\x1b[4;3H");
+    assert!(p.key(b"\r").is_empty());
+    p.screen(&prompt("codex", ""));
+    display.process(&p.key(b"z"));
+    display.process(&p.key(b"\r"));
+    display.process(&p.clear());
+    assert!(!display.screen().contents().contains("↵"));
+}
+
+#[test]
+fn wheel_repeats_emit_changed_rows_and_restore_exactly() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&transcript_frame("AAAA", "BBBB")));
+    display.process(&p.screen(&transcript_frame("BBBB", "CCCC")));
+    display.process(&p.screen(&transcript_frame("CCCC", "DDDD")));
+    display.process(&p.screen(&transcript_frame("CCCC", "DDDD")));
+    let before = display.screen().contents();
+    let cursor = display.screen().cursor_position();
+    let first = p.key(b"\x1b[<64;1;1M");
+    display.process(&first);
+    assert!(display.screen().contents().contains("BBBB"));
+    let second = p.key(b"\x1b[<64;1;1M");
+    display.process(&second);
+    assert!(display.screen().contents().contains("AAAA"));
+    let limited = p.key(b"\x1b[<64;1;1M");
+    let reverse = p.key(b"\x1b[<65;1;1M");
+    display.process(&reverse);
+    assert!(row_clears(&second) > 0);
+    assert!(row_clears(&limited) < row_clears(&first));
+    assert!(limited.len() < first.len());
+    assert!(row_clears(&reverse) <= row_clears(&first));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+}
+
+#[test]
+fn sensitive_text_cr_does_not_paint_enter_hint() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    p.screen(&prompt("codex", ""));
+    let out = p.key(b"password: x\r");
+    assert!(
+        !out.windows("↵".len()).any(|w| w == "↵".as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(p.key(b"a").is_empty());
+}
+
+#[test]
+fn click_then_wheel_and_wheel_then_click_restore_outside_transcript() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&transcript_frame("AAAA", "BBBB")));
+    display.process(&p.screen(&transcript_frame("BBBB", "CCCC")));
+    display.process(&p.screen(&transcript_frame("CCCC", "DDDD")));
+    let before = display.screen().contents();
+    let cursor = display.screen().cursor_position();
+
+    let click = p.key(b"\x1b[<0;3;6M");
+    assert!(click.windows(4).any(|w| w == b"\x1b[7m"));
+    display.process(&click);
+    let wheel = p.key(b"\x1b[<64;1;1M");
+    display.process(&wheel);
+    assert!(display.screen().contents().contains("BBBB"));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+
+    let wheel = p.key(b"\x1b[<64;1;1M");
+    display.process(&wheel);
+    let click = p.key(b"\x1b[<0;2;3M");
+    assert!(click.windows(4).any(|w| w == b"\x1b[7m"));
+    display.process(&click);
+    let moved = p.key(b"\x1b[<0;3;6M");
+    display.process(&moved);
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+}
+
+fn test_cached_row_label(i: usize) -> String {
+    format!("ROW{i:04}")
+}
+
+fn test_cached_rows_frame(i: usize) -> Vec<u8> {
+    transcript_frame(&test_cached_row_label(i), &test_cached_row_label(i + 1))
+}
+
+fn test_cached_has_row(shown: &str, i: usize) -> bool {
+    shown.contains(test_cached_row_label(i).as_str())
+}
+
+#[test]
+fn wheel_scrolls_one_row_per_event_past_burst_and_back() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    let latest = 150usize;
+    for i in 0..=latest {
+        display.process(&p.screen(&test_cached_rows_frame(i)));
+    }
+    let real_contents = display.screen().contents();
+    let real_cursor = display.screen().cursor_position();
+    let mut burst = Vec::new();
+    for _ in 0..70 {
+        burst.extend_from_slice(b"\x1b[<64;1;1M");
+    }
+    display.process(&p.key(&burst));
+    let shown = display.screen().contents();
+    assert!(test_cached_has_row(&shown, latest - 70), "{shown}");
+    assert!(test_cached_has_row(&shown, latest - 70 + 1), "{shown}");
+    assert!(!test_cached_has_row(&shown, latest - 71), "{shown}");
+    assert!(!test_cached_has_row(&shown, latest - 70 + 2), "{shown}");
+    for k in (0..70).rev() {
+        display.process(&p.key(b"\x1b[<65;1;1M"));
+        let top = latest - k;
+        let shown = display.screen().contents();
+        assert!(test_cached_has_row(&shown, top), "down {k}: {shown}");
+        assert!(test_cached_has_row(&shown, top + 1), "down {k}: {shown}");
+        assert!(!test_cached_has_row(&shown, top - 1), "down {k}: {shown}");
+    }
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(display.screen().contents(), real_contents);
+    assert_eq!(display.screen().cursor_position(), real_cursor);
+}
+
+#[test]
+fn mismatched_and_blocked_remote_never_show_stale_or_secret() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    for i in 0..=5 {
+        display.process(&p.screen(&test_cached_rows_frame(i)));
+    }
+    display.process(&p.key(b"\x1b[<64;1;1M"));
+    assert!(test_cached_has_row(&display.screen().contents(), 4));
+    let fresh = transcript_frame("FRESH-TOP", "FRESH-BOT");
+    display.process(&p.screen(&fresh));
+    let shown = display.screen().contents();
+    assert!(
+        shown.contains("FRESH-TOP") && shown.contains("FRESH-BOT"),
+        "{shown}"
+    );
+    assert!(
+        !test_cached_has_row(&shown, 4) && !test_cached_has_row(&shown, 5),
+        "{shown}"
+    );
+    display.process(&p.key(b"\x1b[<64;1;1M"));
+    let after = display.screen().contents();
+    assert!(
+        after.contains("FRESH-TOP") && after.contains("FRESH-BOT"),
+        "{after}"
+    );
+    assert!(!test_cached_has_row(&after, 4), "{after}");
+
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    for i in 0..=5 {
+        display.process(&p.screen(&test_cached_rows_frame(i)));
+    }
+    display.process(&p.key(b"\x1b[<64;1;1M"));
+    let blocked = transcript_frame("password: example", "TOP-SECRET-TOKEN");
+    display.process(&p.screen(&blocked));
+    let before = display.screen().contents();
+    assert!(before.contains("password: example"), "{before}");
+    let out = p.key(b"\x1b[<64;1;1M");
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    display.process(&out);
+    assert_eq!(display.screen().contents(), before);
+    assert!(
+        !before.contains("ROW0004") && !before.contains("ROW0005"),
+        "{before}"
+    );
 }

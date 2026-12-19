@@ -1,4 +1,7 @@
+use std::env;
+use std::ffi::OsString;
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn interactive(host: &str, command: &str, agent: bool, predict: bool) -> Command {
@@ -35,4 +38,16 @@ pub(super) fn herdr(target: &str, command: &str) -> Command {
         command,
     ]);
     ssh
+}
+
+pub(super) fn roam(helper: &Path, mode: &str, target: &str, command: &str) -> Command {
+    let mut cmd = Command::new(helper);
+    cmd.args(["client", mode, target, command]);
+    let mut path = OsString::from("/usr/bin:/bin");
+    if let Some(existing) = env::var_os("PATH") {
+        path.push(":");
+        path.push(existing);
+    }
+    cmd.env("PATH", path);
+    cmd
 }

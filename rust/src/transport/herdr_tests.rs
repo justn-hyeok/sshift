@@ -1,17 +1,24 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATTACH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct TestGrant(PathBuf);
 impl Drop for TestGrant {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join("t2-123.preview"));
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 fn attach(link: &mut Link) -> TestGrant {
     let dir = std::env::temp_dir().join(format!(
-        "sshift-test-{}-{:?}",
+        "sshift-test-{}-{}-{}",
         std::process::id(),
-        std::thread::current().id()
+        ATTACH_SEQ.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("t2-123.preview"), b"").unwrap();
@@ -31,6 +38,18 @@ fn attach(link: &mut Link) -> TestGrant {
     link.local.clear();
     link.remote.clear();
     TestGrant(dir)
+}
+
+fn open_tab(dir: &std::path::Path, stem: &str) -> (String, PathBuf) {
+    let _ = std::fs::remove_file(dir.join(stem));
+    let id = std::fs::read_to_string(dir.join(format!("{stem}.open")))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let tab = dir.join(format!("{stem}.{id}.tab"));
+    (id, tab)
 }
 
 #[test]
@@ -401,6 +420,36 @@ fn rejected_hello_allows_unframed_retry() {
 }
 
 #[test]
+fn backed_up_viewer_forwards_each_key_once() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, frame.as_bytes());
+    link.local.clear();
+    link.remote.clear();
+    link.local.extend(vec![0; LOCAL_LIMIT]);
+    link.frame(false, 2, DATA, b"ab");
+    link.frame(false, 2, DATA, b"c");
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, b"ab");
+    send(&mut expected, 2, DATA, b"c");
+    assert_eq!(link.remote, expected);
+    assert_eq!(link.local.len(), LOCAL_LIMIT);
+    link.local.clear();
+    link.frame(false, 2, DATA, b"q");
+    send(&mut expected, 2, DATA, b"q");
+    assert_eq!(link.remote, expected);
+    assert!(
+        !link.local.make_contiguous().windows(1).any(|w| w == b"q"),
+        "preview after skipped input"
+    );
+    link.frame(true, 2, DATA, frame.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"z");
+    assert_eq!(link.local.back(), Some(&b'z'));
+}
+
+#[test]
 fn fresh_grant_cannot_reuse_old_composer() {
     let mut link = Link::default();
     let grant = attach(&mut link);
@@ -417,4 +466,235 @@ fn fresh_grant_cannot_reuse_old_composer() {
     link.local.clear();
     link.frame(false, 2, DATA, b"z");
     assert_eq!(link.local.back(), Some(&b'z'));
+}
+
+#[test]
+fn active_wheel_split_synchronized_repaint_does_not_flash() {
+    let transcript = |a: &str, b: &str| {
+        format!(
+            "\x1b[?2026h\x1b[2J\x1b[1;1H{a}\x1b[2;1H{b}\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+        )
+    };
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    let view = link.views.get_mut(&2).unwrap();
+    view.agent = Agent::Codex;
+    view.preview = None;
+    view.resize();
+    for (a, b) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")] {
+        link.frame(true, 2, DATA, transcript(a, b).as_bytes());
+    }
+    let history = test_terminal_data(&link.local);
+    let history_len = history.len();
+    let mut displayed = history_len;
+    let mut parser = vt100::Parser::new(10, 80, 0);
+    parser.process(&history);
+    link.local.clear();
+    link.remote.clear();
+    for _ in 0..3 {
+        link.frame(false, 2, DATA, b"\x1b[<64;1;1M");
+    }
+    let predicted = test_terminal_data(&link.local);
+    displayed += predicted.len();
+    parser.process(&predicted);
+    let predicted_screen = parser.screen().contents();
+    assert_eq!(predicted_screen.lines().next().unwrap().trim(), "A");
+    assert_eq!(predicted_screen.lines().nth(1).unwrap().trim(), "B");
+    link.local.clear();
+    let ack = transcript("C", "D");
+    let ack_bytes = ack.as_bytes();
+    for (i, byte) in ack_bytes.iter().enumerate() {
+        link.frame(true, 2, DATA, &[*byte]);
+        if i + 1 < ack_bytes.len() {
+            assert!(link.local.is_empty(), "partial synchronized ack flashed");
+        }
+    }
+    let acked = test_terminal_data(&link.local);
+    parser.process(&acked);
+    assert_eq!(parser.screen().contents(), predicted_screen);
+    displayed += acked.len();
+    assert_eq!(
+        acked
+            .windows(ack.len())
+            .filter(|w| *w == ack.as_bytes())
+            .count(),
+        1
+    );
+    link.remote.clear();
+    link.frame(
+        false,
+        2,
+        CREDIT,
+        &u32::try_from(displayed).unwrap().to_le_bytes(),
+    );
+    let mut expected = Queue::new();
+    send(
+        &mut expected,
+        2,
+        CREDIT,
+        &((history_len + ack.len()) as u32).to_le_bytes(),
+    );
+    assert_eq!(link.remote, expected);
+}
+
+#[test]
+fn stalled_partial_ack_flushes_once_and_forwards_key() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    let view = link.views.get_mut(&2).unwrap();
+    view.agent = Agent::Codex;
+    view.preview = None;
+    view.resize();
+    let prompt = "\x1b[6;1H? for shortcuts\x1b[4;1H› Ask Codex to do anything\x1b[4;3H\x1b[?2026l";
+    let stalled = format!("{prompt}\x1b[?2026h\x1b[1;1H\x1b[?25");
+    link.frame(true, 2, DATA, stalled.as_bytes());
+    assert!(link.local.is_empty());
+    let later = Instant::now() + Duration::from_millis(150);
+    link.tick(later, later);
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, stalled.as_bytes());
+    assert_eq!(link.local, expected);
+    let even_later = later + Duration::from_secs(1);
+    link.tick(even_later, even_later);
+    assert_eq!(link.local, expected);
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 2, DATA, b"x");
+    assert!(link.local.is_empty());
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, b"x");
+    assert_eq!(link.remote, expected);
+}
+
+fn test_terminal_data(q: &Queue) -> Vec<u8> {
+    let raw: Vec<u8> = q.iter().copied().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 9 <= raw.len() {
+        let ch = u32::from_le_bytes(raw[i..i + 4].try_into().unwrap());
+        let kind = raw[i + 4];
+        let len = u32::from_le_bytes(raw[i + 5..i + 9].try_into().unwrap()) as usize;
+        if i + 9 + len > raw.len() {
+            break;
+        }
+        if ch == 2 && kind == DATA {
+            out.extend_from_slice(&raw[i + 9..i + 9 + len]);
+        }
+        i += 9 + len;
+    }
+    out
+}
+
+#[test]
+fn tab_grant_is_live_at_epoch_and_revokes_before_the_next_key() {
+    let mut link = Link::default();
+    let grant = attach(&mut link);
+    let (_, tab) = open_tab(&grant.0, "t2-123.preview");
+    std::fs::write(&tab, b"").unwrap();
+    std::fs::File::open(&tab)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, frame.as_bytes());
+    link.frame(false, 2, DATA, b"a");
+    assert_eq!(link.local.back(), Some(&b'a'));
+    assert!(link.views[&2].enabled);
+    link.local.clear();
+    std::fs::remove_file(&tab).unwrap();
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.local.contains(&b'Q'));
+    assert!(!link.views[&2].enabled);
+}
+
+#[test]
+fn tab_grant_rejects_nonempty_and_symlink() {
+    let mut link = Link::default();
+    let grant = attach(&mut link);
+    let (_, tab) = open_tab(&grant.0, "t2-123.preview");
+    let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    for state in ["malformed", "symlink"] {
+        let _ = std::fs::remove_file(&tab);
+        match state {
+            "malformed" => std::fs::write(&tab, b"unexpected").unwrap(),
+            _ => std::os::unix::fs::symlink("/dev/null", &tab).unwrap(),
+        }
+        link.frame(true, 2, DATA, frame.as_bytes());
+        link.local.clear();
+        link.frame(false, 2, DATA, b"Q");
+        assert!(!link.views[&2].enabled, "{state}");
+        assert!(link.local.is_empty(), "{state}");
+        link.remote.clear();
+    }
+}
+
+#[test]
+fn tab_grant_close_cleans_up_and_reattach_cannot_reuse_the_id() {
+    let stem = "t2-123.preview";
+    let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    for incoming in [true, false] {
+        let mut link = Link::default();
+        let grant = attach(&mut link);
+        let (id, tab) = open_tab(&grant.0, stem);
+        std::fs::write(&tab, b"").unwrap();
+        let open = grant.0.join(format!("{stem}.open"));
+        link.frame(incoming, 2, CLOSE, b"");
+        assert!(!open.exists(), "incoming={incoming}");
+        assert!(!tab.exists(), "incoming={incoming}");
+        link.frame(
+            false,
+            0,
+            DATA,
+            br#"{"method":"terminal.attach","id":1,"params":{"rows":10,"cols":80}}"#,
+        );
+        link.frame(
+            true,
+            0,
+            DATA,
+            br#"{"id":1,"result":{"channel":2,"terminal":{"address":"t2","created_ms":123,"status":{"app":"claude-code"}}}}"#,
+        );
+        let (new_id, new_tab) = open_tab(&grant.0, stem);
+        assert_ne!(new_id, id);
+        std::fs::write(&tab, b"").unwrap();
+        link.frame(true, 2, DATA, frame.as_bytes());
+        link.local.clear();
+        link.frame(false, 2, DATA, b"Q");
+        assert!(!link.views[&2].enabled);
+        assert!(link.local.is_empty());
+        std::fs::write(&new_tab, b"").unwrap();
+        link.frame(true, 2, DATA, frame.as_bytes());
+        link.local.clear();
+        link.frame(false, 2, DATA, b"z");
+        assert_eq!(link.local.back(), Some(&b'z'));
+        assert!(link.views[&2].enabled);
+    }
+}
+
+#[test]
+fn tab_grant_does_not_cross_to_a_new_channel() {
+    let mut link = Link::default();
+    let grant = attach(&mut link);
+    let (id, tab) = open_tab(&grant.0, "t2-123.preview");
+    std::fs::write(&tab, b"").unwrap();
+    link.frame(
+        false,
+        0,
+        DATA,
+        br#"{"method":"terminal.attach","id":2,"params":{"rows":10,"cols":80}}"#,
+    );
+    link.frame(true, 0, DATA, br#"{"id":2,"result":{"channel":3,"terminal":{"address":"t3","created_ms":123,"status":{"app":"claude-code"}}}}"#);
+    let (t3, _) = open_tab(&grant.0, "t3-123.preview");
+    assert_ne!(t3, id);
+    let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    for ch in [2, 3] {
+        link.frame(true, ch, DATA, frame.as_bytes());
+    }
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 3, DATA, b"private");
+    assert!(link.local.is_empty());
+    assert!(!link.views[&3].enabled);
+    link.frame(false, 2, DATA, b"ok");
+    assert!(link.local.make_contiguous().ends_with(b"ok"));
+    assert!(link.views[&2].enabled);
 }

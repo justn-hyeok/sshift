@@ -47,9 +47,10 @@ impl Preview {
                 data = &data[..part.start()];
             }
         }
+        let mouse = self.pending.keys.is_empty() && self.note_mouse(data);
         let input = REPORT.replace_all(data, &b""[..]);
         if input.is_empty() {
-            return Vec::new();
+            return if mouse { self.show(None) } else { Vec::new() };
         }
         let mut bytes = std::mem::take(&mut self.fragments.utf8);
         bytes.extend_from_slice(&input);
@@ -64,7 +65,7 @@ impl Preview {
             Err(_) => return self.clear(),
         };
         if text.is_empty() {
-            return Vec::new();
+            return if mouse { self.show(None) } else { Vec::new() };
         }
         let submit = text.ends_with(['\r', '\n']);
         let text = if submit {
@@ -90,17 +91,23 @@ impl Preview {
             // An empty Enter may produce no echo to acknowledge a submission.
             return Vec::new();
         }
+        let mut out = Vec::new();
+        if self.gesture_until.is_some() {
+            self.drop_gesture();
+            out = std::mem::take(&mut self.restore);
+        }
         if !self.pending.push(text, submit, Instant::now()) {
-            return self.clear();
+            out.extend(self.clear());
+            return out;
         }
-        if text.is_empty() {
-            return Vec::new();
+        if !text.is_empty() {
+            out.extend(self.show(Some(text)));
         }
-        if !self.restore.is_empty() && !self.pending.keys.contains('\x7f') {
-            return self.draw(Some(text));
+        if submit && self.recognized() && self.overlay_cursor().is_some() {
+            self.submit_hint = true;
+            self.gesture_until = Some(Instant::now() + super::GESTURE);
+            out.extend(self.paint_gesture());
         }
-        let mut out = std::mem::take(&mut self.restore);
-        out.extend(self.draw(None));
         out
     }
 }

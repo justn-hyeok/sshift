@@ -1,8 +1,16 @@
 use regex::Regex;
 use serde_json::Value;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
+
+const OPEN_MODE: u32 = 0o600;
+const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 pub(crate) fn permit_path(base: Option<&Path>, terminal: &Value) -> Option<PathBuf> {
     let address = terminal["address"].as_str()?.rsplit('/').next()?;
@@ -20,9 +28,128 @@ pub(crate) fn permit_path(base: Option<&Path>, terminal: &Value) -> Option<PathB
 
 pub(crate) fn permitted(path: Option<&Path>) -> bool {
     path.and_then(|p| p.symlink_metadata().ok())
-        .filter(|m| m.is_file() && m.len() == 0)
+        .filter(|m| m.is_file() && m.len() == 0 && m.uid() == uid() && m.mode() & 0o022 == 0)
         .and_then(|m| m.modified().ok()?.elapsed().ok())
         .is_some_and(|age| age < Duration::from_secs(900))
+}
+
+pub(crate) struct Until {
+    file: File,
+    open: PathBuf,
+    tab: PathBuf,
+    id: [u8; 32],
+}
+
+impl Until {
+    pub(crate) fn claim(permit: &Path) -> Option<Self> {
+        let dir = permit.parent()?;
+        host_dir(dir)?;
+        let open = appended(permit, b".open");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(OPEN_MODE)
+            .custom_flags(OPEN_FLAGS)
+            .open(&open)
+            .ok()?;
+        owned_open(&file, &open)?;
+        file.try_lock().ok()?;
+        owned_open(&file, &open)?;
+        let id = fresh_id()?;
+        file.set_len(0).ok()?;
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.write_all(&id).ok()?;
+        let mut suffix = [0u8; 37];
+        suffix[0] = b'.';
+        suffix[1..33].copy_from_slice(&id);
+        suffix[33..].copy_from_slice(b".tab");
+        Some(Self {
+            file,
+            open,
+            tab: appended(permit, &suffix),
+            id,
+        })
+    }
+
+    pub(crate) fn granted(&self) -> bool {
+        self.tab.symlink_metadata().ok().is_some_and(|m| {
+            m.is_file() && m.len() == 0 && m.uid() == uid() && m.mode() & 0o022 == 0
+        })
+    }
+
+    fn ours(&mut self) -> bool {
+        owned_open(&self.file, &self.open).is_some_and(|m| m.len() == 32) && {
+            let mut buf = [0u8; 32];
+            self.file.seek(SeekFrom::Start(0)).is_ok()
+                && self.file.read_exact(&mut buf).is_ok()
+                && buf == self.id
+        }
+    }
+}
+
+impl Drop for Until {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tab);
+        if self.ours() {
+            let _ = fs::remove_file(&self.open);
+        }
+    }
+}
+
+fn uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn appended(path: &Path, suffix: &[u8]) -> PathBuf {
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    bytes.extend_from_slice(suffix);
+    PathBuf::from(OsStr::from_bytes(&bytes))
+}
+
+fn host_dir(dir: &Path) -> Option<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .ok()?;
+            fs::symlink_metadata(dir).ok()?
+        }
+        Err(_) => return None,
+    };
+    (meta.file_type().is_dir() && meta.uid() == uid()).then_some(())
+}
+
+fn owned_open(file: &File, path: &Path) -> Option<fs::Metadata> {
+    let fd = file.metadata().ok()?;
+    let path = fs::symlink_metadata(path).ok()?;
+    (private_open(&fd) && private_open(&path) && fd.dev() == path.dev() && fd.ino() == path.ino())
+        .then_some(fd)
+}
+
+fn private_open(m: &fs::Metadata) -> bool {
+    m.is_file() && m.nlink() == 1 && m.uid() == uid() && m.mode() & 0o7777 == OPEN_MODE
+}
+
+fn fresh_id() -> Option<[u8; 32]> {
+    let mut raw = [0u8; 16];
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut raw)
+        .ok()?;
+    let mut id = [0u8; 32];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, b) in raw.iter().enumerate() {
+        id[i * 2] = HEX[(b >> 4) as usize];
+        id[i * 2 + 1] = HEX[(b & 0xf) as usize];
+    }
+    Some(id)
 }
 
 pub(crate) fn sensitive(line: &str) -> bool {
@@ -55,4 +182,44 @@ pub(crate) fn sensitive(line: &str) -> bool {
                 || REQUEST.is_match(before)
                 || (after.is_empty() && PREFIX.is_match(before.trim())))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn permitted_rejects_writable_grant_and_accepts_private_file() {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "sshift-permitted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("t2-123.preview");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(permitted(Some(&path)), "private fresh grant rejected");
+        for mode in [0o620, 0o602, 0o666] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                !permitted(Some(&path)),
+                "writable grant mode {mode:o} accepted"
+            );
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(permitted(Some(&path)), "private grant rejected after reset");
+    }
 }

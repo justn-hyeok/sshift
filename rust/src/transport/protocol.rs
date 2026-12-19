@@ -1,7 +1,7 @@
 //! Herdr generation 1 framing, channel lifetime and display credit.
 use crate::agents::Agent;
 use crate::prediction::Preview;
-use crate::security::{permit_path, permitted};
+use crate::security::{permit_path, permitted, Until};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind};
@@ -13,6 +13,9 @@ const CREDIT: u8 = 1;
 const CLOSE: u8 = 2;
 const RESIZE: u8 = 3;
 const LIMIT: usize = 16 << 20;
+pub(super) const LOCAL_LIMIT: usize = 256 * 1024;
+pub(super) const REMOTE_LIMIT: usize = 256 * 1024;
+pub(super) const PREVIEW_RESERVE: usize = 16 * 1024;
 pub(super) type Queue = VecDeque<u8>;
 
 fn send(out: &mut Queue, ch: u32, kind: u8, data: &[u8]) {
@@ -24,6 +27,7 @@ fn send(out: &mut Queue, ch: u32, kind: u8, data: &[u8]) {
 
 struct View {
     permit: Option<PathBuf>,
+    until: Option<Until>,
     agent: Agent,
     rows: u16,
     cols: u16,
@@ -31,7 +35,7 @@ struct View {
     enabled: bool,
     extra: u64,
     first_paint: bool,
-    held: Option<(Instant, Vec<u8>)>,
+    held: Option<(Instant, Vec<u8>, usize)>,
 }
 
 impl View {
@@ -49,7 +53,8 @@ impl View {
     }
 
     fn refresh(&mut self, out: &mut Queue, ch: u32) {
-        let enabled = permitted(self.permit.as_deref());
+        let enabled =
+            permitted(self.permit.as_deref()) || self.until.as_ref().is_some_and(Until::granted);
         if enabled != self.enabled {
             self.clear(out, ch);
             if let Some(p) = &mut self.preview {
@@ -60,15 +65,15 @@ impl View {
     }
 
     fn display(&mut self, out: &mut Queue, ch: u32, data: &[u8], original: usize) {
-        self.extra += (data.len() - original) as u64;
+        self.extra += data.len().saturating_sub(original) as u64;
         for chunk in data.chunks(LIMIT) {
             send(out, ch, DATA, chunk);
         }
     }
 
     fn flush_snapshot(&mut self, out: &mut Queue, ch: u32) {
-        if let Some((_, bytes)) = self.held.take() {
-            send(out, ch, DATA, &bytes);
+        if let Some((_, bytes, original)) = self.held.take() {
+            self.display(out, ch, &bytes, original);
             self.first_paint = false;
         }
     }
@@ -152,8 +157,21 @@ impl Link {
             .as_str()
             .or_else(|| terminal["argv"][0].as_str()?.rsplit('/').next())?;
         let agent = Agent::named(if app == "claude-code" { "claude" } else { app })?;
+        let permit = permit_path(self.base.as_deref(), terminal);
+        let until = permit.as_ref().and_then(|p| {
+            if self
+                .views
+                .values()
+                .any(|v| v.until.is_some() && v.permit.as_ref() == Some(p))
+            {
+                None
+            } else {
+                Until::claim(p)
+            }
+        });
         let mut view = View {
-            permit: permit_path(self.base.as_deref(), terminal),
+            permit,
+            until,
             agent,
             rows,
             cols,
@@ -169,7 +187,7 @@ impl Link {
     }
 
     fn frame(&mut self, incoming: bool, ch: u32, kind: u8, data: &[u8]) {
-        if incoming && kind != DATA {
+        if incoming && kind != DATA && kind != CREDIT {
             if let Some(view) = self.views.get_mut(&ch) {
                 view.flush_snapshot(&mut self.local, ch);
             }
@@ -218,29 +236,44 @@ impl Link {
                 }
                 if incoming {
                     let rendered = p.screen(data);
-                    // Herdr can attach mid-repaint. Hold only remote output until
-                    // the prompt is usable, never keys typed into an unknown field.
-                    if view.first_paint
-                        && view.agent == Agent::Codex
-                        && p.synchronizing()
-                        && view.held.as_ref().map_or(0, |(_, b)| b.len()) + rendered.len() <= 65536
+                    // Hold viewer output across a first Codex paint or a split
+                    // wheel repaint. Parse immediately; never hold keys.
+                    let room =
+                        view.held.as_ref().map_or(0, |(_, b, _)| b.len()) + rendered.len() <= 65536;
+                    if room
+                        && ((view.first_paint && view.agent == Agent::Codex && p.synchronizing())
+                            || (p.painted_wheel() && p.incomplete()))
                     {
-                        let (_, bytes) = view.held.get_or_insert_with(|| {
-                            (Instant::now() + Duration::from_millis(120), Vec::new())
+                        let (_, bytes, original) = view.held.get_or_insert_with(|| {
+                            (Instant::now() + Duration::from_millis(120), Vec::new(), 0)
                         });
                         bytes.extend(rendered);
+                        *original = original.saturating_add(data.len());
                         return;
                     }
                     view.first_paint = false;
-                    if let Some((_, mut bytes)) = view.held.take() {
-                        let original = bytes.len() + data.len();
+                    if let Some((_, mut bytes, original)) = view.held.take() {
                         bytes.extend(rendered);
-                        view.display(&mut self.local, ch, &bytes, original);
+                        view.display(
+                            &mut self.local,
+                            ch,
+                            &bytes,
+                            original.saturating_add(data.len()),
+                        );
                     } else {
                         view.display(&mut self.local, ch, &rendered, data.len());
                     }
                 } else {
                     send(&mut self.remote, ch, kind, data);
+                    if self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT {
+                        let restore = p.clear();
+                        p.reset_input();
+                        view.flush_snapshot(&mut self.local, ch);
+                        if !restore.is_empty() {
+                            view.display(&mut self.local, ch, &restore, 0);
+                        }
+                        return;
+                    }
                     let preview = p.key(data);
                     view.display(&mut self.local, ch, &preview, 0);
                 }
@@ -271,7 +304,7 @@ impl Link {
             next = next.min(deadline);
         }
         for (&ch, view) in &mut self.views {
-            if let Some((deadline, _)) = view.held {
+            if let Some((deadline, ..)) = view.held {
                 if deadline <= now {
                     view.flush_snapshot(&mut self.local, ch);
                 } else {
@@ -283,7 +316,11 @@ impl Link {
             }
             if let Some(deadline) = view.preview.as_ref().and_then(Preview::deadline) {
                 if deadline <= now {
-                    view.clear(&mut self.local, ch)
+                    view.flush_snapshot(&mut self.local, ch);
+                    if let Some(p) = &mut view.preview {
+                        let restore = p.expire(now);
+                        view.display(&mut self.local, ch, &restore, 0);
+                    }
                 } else {
                     next = next.min(deadline)
                 }
