@@ -25,7 +25,7 @@ jobs:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -94,7 +94,7 @@ jobs:
         run: python3 rust/bench_ci.py "$RUNNER_TEMP/baseline-target/release/sshift" --mode "$MODE" --output baseline.json
       - name: Run full comparison
         if: steps.plan.outputs.mode == 'full'
-        run: python3 rust/bench_compare.py "$RUNNER_TEMP/candidate-target/release/sshift" --output compare.json
+        run: TMPDIR="$HOME" python3 rust/bench_compare.py "$RUNNER_TEMP/candidate-target/release/sshift" --output compare.json
       - name: Fetch previous history
         if: steps.plan.outputs.mode == 'full'
         run: |
@@ -116,7 +116,7 @@ jobs:
           python3 rust/bench_report.py "${args[@]}"
       - name: Upload benchmark artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-artifact
           path: |
@@ -142,16 +142,16 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: '[[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - name: Download benchmark artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: benchmark-artifact
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - name: Deploy Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
   release-assets:
     needs: bench
     if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v') && github.ref == format('refs/tags/{0}', github.event.release.tag_name)
@@ -164,7 +164,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: '[[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - name: Download benchmark artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: benchmark-artifact
       - name: Attach summary and metrics to release
