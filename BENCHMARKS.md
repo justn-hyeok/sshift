@@ -4,6 +4,25 @@
 
 2026년 12월 20일 측정 · 모든 시간은 밀리초(ms)
 
+## GitHub Actions
+
+[Live results](https://justn-hyeok.github.io/sshift/) · [Run workflow](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
+
+Choose **Run workflow → main → full** for a new dashboard point. Choose **quick** for a smoke test. Download `benchmark-artifact` for the raw JSON and report. A rerun replaces the same label in the last 50 results.
+
+| 실행 | 비교 기준 | 결과 |
+|---|---|---|
+| PR | 대상 브랜치의 기준 커밋 | quick 요약과 파일 |
+| 수동 | 현재 이력의 최신 정식 버전 태그 | main에서 full 실행 시 그래프와 배지 갱신 |
+| 정식 릴리즈 발행 | 직전 정식 버전 태그 | full 결과 게시 및 해당 릴리즈에 요약과 JSON 첨부 |
+
+Ubuntu 24.04 runs both Rust builds against the same synthetic Codex prompt in a local PTY. The timer stops at the first preview or the peer acknowledgement. Check **previews** before interpreting a fast result. A zero-delay acknowledgement can also be fast. The English badge shows this test’s p50 in ms.
+
+- **입력** — 13개 언어의 확정 문자, 클릭, 스크롤, Enter, Backspace를 측정한다. IME 조합과 디스플레이 지연은 제외한다. 표본 수가 적으면 p95와 p99가 최댓값에 가까워진다.
+- **지연과 출력** — full은 응답을 0·50·100·200·400ms 늦춘다. JSON의 `ack_p50`은 응답까지 걸린 시간이다. 4MiB와 16MiB 출력은 바이트 일치 여부도 검사한다. CPU 시간과 최대 RSS는 벤치 실행 중 자식 프로세스 기준이다.
+- **비교** — 영문 입력 후 테스트 앱이 40ms 뒤에 응답한다. Local PTY와 sshift는 로컬에서, SSH와 Mosh 상시 예측은 루프백에서 실행한다. Local PTY 값에도 앱의 대기가 포함된다. 아래 실측 SSH 수치와는 환경이 다르다.
+- **판정** — 영문 또는 한글 미리보기가 0건이거나 기준 건수의 절반 미만이면 실패한다. 공유 러너에서 지연이 25% 이상 늘면 경고로 표시한다.
+
 ## Multilingual input
 
 The Rust development build previewed all 60 measured samples before the remote response. Each sample was sent as one UTF-8 input event. The times below are medians for the whole sample. They exclude IME composition and physical display latency.

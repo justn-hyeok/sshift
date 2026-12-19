@@ -4,6 +4,8 @@ You’ve got to try sshift—it’s addictive as hell.
 
 [한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.3](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.3)
 
+[![Linux PTY English p50](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [Run benchmarks](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
+
 sshift previews typing, clicks, and recently viewed rows while you use Codex, Claude Code, or agy over SSH.
 The remote app receives your original input. Its next screen update replaces the local preview.
 

@@ -2,6 +2,8 @@
 
 [English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.3](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.3)
 
+[![Linux PTY 영문 입력 중앙값](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [벤치마크 실행](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
+
 SSH로 Codex, Claude Code, agy를 사용할 때 원격 응답을 기다리는 동안 입력을 로컬에서 먼저 보여준다. 입력은 원격 앱에 그대로 전달되고, 원격 화면이 도착하면 미리보기를 교체한다.
 
 | 동작 | 먼저 보이는 것 (로컬 미리보기) | 원격 확인이 필요한 것 |

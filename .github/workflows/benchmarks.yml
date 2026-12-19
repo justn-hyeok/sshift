@@ -1,0 +1,174 @@
+name: Benchmarks
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Benchmark mode
+        type: choice
+        options: [full, quick]
+        default: full
+  release:
+    types: [published]
+
+permissions: {}
+concurrency:
+  group: benchmarks-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan benchmark
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          BASE_REF=""
+          BASE_LABEL=""
+          case "$EVENT_NAME" in
+            pull_request) MODE=quick; LABEL="${GITHUB_SHA:0:7}"; BASE_REF="$PR_BASE_SHA"; BASE_LABEL="${PR_BASE_SHA:0:7}" ;;
+            release) MODE=full; LABEL="$RELEASE_TAG" ;;
+            workflow_dispatch)
+              MODE="${INPUT_MODE:-full}"
+              if [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then LABEL="$REF_NAME"; else LABEL="${GITHUB_SHA:0:7}"; fi
+              ;;
+            *) echo "Unsupported event: $EVENT_NAME" >&2; exit 1 ;;
+          esac
+          if [[ "$EVENT_NAME" == release || "$EVENT_NAME" == workflow_dispatch ]]; then
+            CURRENT_TAG=""
+            if [[ "$EVENT_NAME" == release ]]; then CURRENT_TAG="$RELEASE_TAG"; fi
+            while IFS= read -r tag; do
+              if [[ -n "$tag" && "$tag" != "$CURRENT_TAG" ]]; then BASE_REF="$tag"; BASE_LABEL="$tag"; break; fi
+            done < <(git tag --merged HEAD --sort=-version:refname --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+          fi
+          printf 'mode=%s\nlabel=%s\nbase_ref=%s\nbase_label=%s\n' "$MODE" "$LABEL" "$BASE_REF" "$BASE_LABEL" >> "$GITHUB_OUTPUT"
+      - name: Test benchmark report
+        run: python3 -m unittest discover -s rust -p test_bench_report.py
+      - name: Build candidate
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/candidate-target
+        run: env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTC_WRAPPER cargo build --release --locked --manifest-path rust/Cargo.toml
+      - name: Build baseline
+        if: steps.plan.outputs.base_ref != ''
+        env:
+          BASE_REF: ${{ steps.plan.outputs.base_ref }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/baseline-target
+        run: |
+          set -euo pipefail
+          BASE_DIR="$RUNNER_TEMP/baseline-src"
+          git worktree add --detach "$BASE_DIR" "$BASE_REF"
+          env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTC_WRAPPER \
+            cargo build --release --locked --manifest-path "$BASE_DIR/rust/Cargo.toml"
+      - name: Install loopback comparison tools
+        if: steps.plan.outputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mosh openssh-server
+          sudo mkdir -p /run/sshd
+      - name: Run candidate benchmark
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+        run: python3 rust/bench_ci.py "$RUNNER_TEMP/candidate-target/release/sshift" --mode "$MODE" --output current.json
+      - name: Run baseline benchmark
+        if: steps.plan.outputs.base_ref != ''
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+        run: python3 rust/bench_ci.py "$RUNNER_TEMP/baseline-target/release/sshift" --mode "$MODE" --output baseline.json
+      - name: Run full comparison
+        if: steps.plan.outputs.mode == 'full'
+        run: python3 rust/bench_compare.py "$RUNNER_TEMP/candidate-target/release/sshift" --output compare.json
+      - name: Fetch previous history
+        if: steps.plan.outputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          code=$(curl -sSL --retry 2 --max-time 30 -o history.json -w '%{http_code}' \
+            https://justn-hyeok.github.io/sshift/history.json?run=${{ github.run_id }})
+          if [[ "$code" == 404 ]]; then rm -f history.json; echo "No previous history; starting fresh"
+          elif [[ "$code" != 200 ]]; then echo "Failed to fetch history (HTTP $code)" >&2; exit 1; fi
+      - name: Build report
+        env:
+          LABEL: ${{ steps.plan.outputs.label }}
+          BASE_LABEL: ${{ steps.plan.outputs.base_label }}
+        run: |
+          set -euo pipefail
+          args=(--current current.json --label "$LABEL" --out site)
+          if [[ -f baseline.json && -n "$BASE_LABEL" ]]; then args+=(--baseline baseline.json --base-label "$BASE_LABEL"); fi
+          if [[ -f compare.json ]]; then args+=(--compare compare.json); fi
+          if [[ -f history.json ]]; then args+=(--history history.json); fi
+          python3 rust/bench_report.py "${args[@]}"
+      - name: Upload benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-artifact
+          path: |
+            site
+            current.json
+            baseline.json
+            compare.json
+          if-no-files-found: warn
+  pages:
+    needs: bench
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'full') || (github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v') && github.ref == format('refs/tags/{0}', github.event.release.tag_name))
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Validate release tag
+        if: github.event_name == 'release'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: '[[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - name: Download benchmark artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-artifact
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+  release-assets:
+    needs: bench
+    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v') && github.ref == format('refs/tags/{0}', github.event.release.tag_name)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: '[[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - name: Download benchmark artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-artifact
+      - name: Attach summary and metrics to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" site/summary.md current.json --repo "$GITHUB_REPOSITORY"
