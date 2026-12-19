@@ -2,34 +2,41 @@
 
 You’ve got to try sshift—it’s addictive as hell.
 
-Under active development · [한국어 안내와 벤치마크](README.ko.md)
+[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.2](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.2)
 
-Preview typed characters locally while Codex, Claude Code or agy runs over
-SSH. The remote CLI receives the original input. When its display catches
-up, sshift reconciles the preview with the terminal output.
+sshift previews typing, clicks, and recently viewed rows while you use Codex, Claude Code, or agy over SSH.
+The remote app receives your original input. Its next screen update replaces the local preview.
 
-## Herdr plugin for Apple silicon Macs
+In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean syllable was **0.147ms**. The remote acknowledgement took **373.233ms** on the same connection setup.
 
-[Download the plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip), unzip it and double-click **sshift/Install.command**.
-The plugin bundles its own relay. Open **sshift · 입력 예측 설정** and add your SSH alias.
-The remote Mac needs Herdr Core. Previews are off by default.
-Grant **15분 허용** for 15 minutes or **닫을 때까지 허용** for the current attachment.
-Revoke access before entering credentials. Local speed logs record timing and byte counts by default.
-See [updates, privacy and removal](rust/README.md) for details.
+**Previews are off by default.** Keep them off for passwords, tokens, and verification codes. Prompt detection is still under active development.
 
-## Standalone CLI for Apple silicon Macs
+## Choose one installation
 
-**[Download the prebuilt Rust client for macOS arm64](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.2)**.
-This archive includes the standalone CLI and a Herdr mod that uses it. Install only one package.
-You don't need a Rust toolchain.
+| Where you work | Package | What you get |
+|---|---|---|
+| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
+| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
+| Linux or macOS with Python | [Python prototype](#python-prototype-for-linux) | Standalone command for typing previews |
 
-On Linux, use the [standalone Python prototype](#python-prototype-for-linux).
-Both versions install the `sshift` command, so install only one per environment.
+Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs share the command name `sshift`. For an existing installation, read the [upgrade guide](rust/README.md#update-or-restore-the-plugin) first.
 
-Save the [archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz)
-and its [SHA-256 checksum](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz.sha256)
-in the same folder. Open a terminal there and run the following commands
-for a fresh installation.
+## Start in Herdr
+
+Install sshift on the local Mac. The remote host needs Herdr Core and your agent.
+Replace `devbox` with an SSH alias that works with `ssh -oBatchMode=yes devbox true`.
+
+1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.2-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
+2. Unzip the file and double-click **sshift/Install.command**. macOS may block an unnotarized download.
+3. In the Herdr command palette, open **sshift · 입력 예측 설정**. Enter `devbox` and choose **머신 추가**.
+4. Start your agent on **sshift-devbox**. If you launched it from a shell, reattach the tab.
+5. Return to settings. Choose **15분 허용** for 15 minutes or **닫을 때까지 허용** for this attachment. Choose **허용 취소** to revoke access.
+
+The relay records [local timing and byte counts](rust/README.md#speed-logs) by default. Select **속도 로그 끄기** to stop recording.
+
+## Install the standalone CLI on Apple silicon
+
+Save the CLI archive and checksum in one folder. Run these commands there.
 
 ```sh
 shasum -a 256 -c sshift-0.2.2-macos-arm64.tar.gz.sha256 &&
@@ -39,19 +46,9 @@ shasum -a 256 -c sshift-0.2.2-macos-arm64.tar.gz.sha256 &&
   ~/.local/bin/sshift --version
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. The installer leaves existing
-binaries and mods untouched. See [setup and removal](rust/README.md).
-
-### Build from source (optional)
-
-With stable Rust installed, run `./rust/install.sh` from the repository root.
-
-### Use Herdr (optional)
-
-Open the Herdr command palette and search for **sshift**. Add an SSH alias to
-create a separate machine. After opening an agent terminal, choose
-**15분 허용** to grant preview permission for 15 minutes. If you started the
-agent from a shell, reattach the tab first. Use **허용 취소** to revoke access.
+Add `~/.local/bin` to your `PATH` and [start a session](#first-cli-session).
+To build from source with stable Rust, run `./rust/install.sh` from the repository root.
+See [removal instructions](rust/README.md#remove).
 
 ## Python prototype for Linux
 

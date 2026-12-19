@@ -1,10 +1,12 @@
-# sshift for Herdr
+# sshift for Herdr and the standalone CLI
 
 The Rust client runs on the Mac where you type. Herdr Core and the agent
 run on the SSH host. The remote host does not need sshift. The standalone
 CLI also runs without Herdr.
 
 ## Install the Herdr plugin on Apple silicon
+
+Use these steps for the plugin ZIP. For the CLI archive, follow [Standalone examples](#standalone-examples).
 
 Unzip the plugin, open the **sshift** folder and double-click
 **Install.command**. The plugin includes its own relay in `bin/sshift`.
@@ -14,42 +16,6 @@ download. Check the source before opening it.
 
 The plugin lives in `~/.config/herdr-app/mods/sshift`. If you set
 `HERDR_APP_HOME`, the installer uses that folder's `mods` directory.
-You can also copy the entire **sshift** folder there yourself. Keep its
-name and contents intact. Existing installations are protected. A
-matching copy is left in place. Without `--upgrade`, any other copy is
-left untouched: back it up and move it aside before replacing it.
-Existing machines keep their original relay paths. Keep the old binary
-while any machine still uses it.
-
-`Install.command --upgrade` is explicit opt-in. It backs up a known
-managed plugin to `sshift.bak` beside `mods` and replaces `mods/sshift`.
-It refuses when `sshift.bak` already exists, when `mods/sshift` is a
-symlink, when the folder is unmanaged, or when it contains extra files.
-Generated `jsconfig.json` and `gpui-kit.d.ts` files are accepted as
-regular files only; symlinks are rejected. It never overwrites the
-backup. If replacement fails, the previous folder is moved back.
-
-```sh
-# From the unzipped sshift folder, after relays using the current plugin
-# are idle.
-./Install.command --upgrade
-```
-
-The backup is `~/.config/herdr-app/sshift.bak`, or
-`$HERDR_APP_HOME/sshift.bak` when that variable is set. Rollback once
-every sshift relay that used the new copy is idle. Do not overwrite an
-existing `sshift.bak` or `sshift.failed`. Keep both outside `mods` so
-Herdr does not load duplicate plugins.
-
-```sh
-test ! -e ~/.config/herdr-app/sshift.failed &&
-  test ! -L ~/.config/herdr-app/sshift.failed &&
-  mv -n ~/.config/herdr-app/mods/sshift ~/.config/herdr-app/sshift.failed &&
-  mv -n ~/.config/herdr-app/sshift.bak ~/.config/herdr-app/mods/sshift
-```
-
-If `HERDR_APP_HOME` is set, use that folder in place of
-`~/.config/herdr-app` in all four commands.
 
 ## Connect a machine
 
@@ -98,12 +64,14 @@ text or prevent the remote application from echoing or recording input.
 After upgrading, restart older relay processes when their terminals are
 idle. Old versions use different defaults and do not read per-terminal grants.
 
-## Current tabs and speed diagnostics
+### Grant access to current tabs
 
 **현재 탭 전체 15분 허용** grants previews to the supported tabs listed in
 settings across machines. The mod checks the host, terminal identity and
 application again before granting. It skips attachments already allowed
 until close. New tabs need a separate grant.
+
+## Speed logs
 
 The local Herdr relay automatically records speed samples during activity.
 This runs independently of input preview grants. Select
@@ -133,6 +101,59 @@ An idle application can also cause long read gaps. These gaps do not measure
 network round-trip time. A persistent local queue suggests slow delivery to
 the viewer. The relay cannot measure when the viewer actually paints pixels.
 
+## Update or restore the plugin
+
+Close the connections that use the old relay before switching versions.
+Existing machines keep their original relay paths. Keep the old executable
+until you know which machines use it.
+
+| Existing installation | How to update |
+|---|---|
+| Plugin ZIP with `mods/sshift/bin/sshift` | Run the new ZIP installer with `--upgrade`. |
+| CLI archive or source install with `~/.local/bin/sshift` | Back up the command and mod together. Install the new CLI archive. |
+| Custom mod or extra files | Review the files and back them up manually before making changes. |
+
+### Update a bundled plugin
+
+From the new ZIP's extracted **sshift** folder, run the command below.
+Without the flag, the installer leaves the existing plugin in place.
+
+```sh
+./Install.command --upgrade
+```
+
+The installer moves the previous plugin to `sshift.bak` beside `mods`.
+It stops if a backup or failed copy exists. It also rejects symlinks and
+unrecognized files. Herdr can generate `jsconfig.json` and `gpui-kit.d.ts`
+as regular files. If replacement fails, the installer attempts to restore
+the previous folder. Check the backup before retrying.
+
+### Restore a bundled plugin
+
+Stop any relays using the new copy. Check that the backup contains the
+version you want. This command keeps the displaced copy outside `mods`.
+
+```sh
+root="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+test -d "$root/sshift.bak" &&
+  test ! -L "$root/sshift.bak" &&
+  test -x "$root/sshift.bak/bin/sshift" &&
+  test ! -e "$root/sshift.failed" &&
+  test ! -L "$root/sshift.failed" &&
+  mv -n "$root/mods/sshift" "$root/sshift.failed" &&
+  mv -n "$root/sshift.bak" "$root/mods/sshift"
+```
+
+### Update a CLI installation
+
+1. Locate the installed command at `~/.local/bin/sshift` and the plugin in
+   `~/.config/herdr-app/mods/sshift`. If you set `HERDR_APP_HOME`, use
+   its `mods/sshift` directory instead.
+2. Move both to an empty backup folder outside `mods`. Give the executable
+   and folder distinct names, such as `sshift-cli` and `sshift-mod`.
+3. Run `./install.sh` in the new CLI archive. Check `~/.local/bin/sshift --version`.
+4. To roll back, move the new pair aside and restore both original paths.
+
 ## Standalone examples
 
 For a separate CLI installation, run `./install.sh` from the standalone
@@ -156,41 +177,12 @@ or `~.` at the start of a line to disconnect. Enter can submit a draft.
 With `--predict --show-pid`, send SIGUSR1 to that local PID to disable previews
 for the rest of the session.
 
-## Verification
+## How previews behave
 
-To package the plugin from this directory on an Apple silicon Mac, provide
-the project license and notices for the locked plugin dependencies.
-The plugin build keeps Unicode case matching, whitespace and word boundaries
-for the credential checks. It omits unused regex engines and symbol names.
-The ordinary CLI build retains the default regex features.
-Use a new output filename. The packaging script prints the ZIP's SHA-256.
-
-```sh
-export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=registry --remap-path-prefix=$PWD=sshift"
-cargo build --profile plugin --no-default-features --locked
-cargo test --profile plugin --no-default-features --locked -- --include-ignored
-./package-plugin.sh target/plugin/sshift ../LICENSE THIRD-PARTY-NOTICES.md sshift-herdr.zip
-sh test_plugin.sh "$PWD/sshift-herdr.zip"
-```
-
-Run the full client checks from the source tree.
-
-```sh
-cargo fmt --check
-cargo test --locked -- --include-ignored
-cargo clippy --locked --all-targets -- -D warnings
-cargo build --release --locked
-python3 test_pty.py target/release/sshift
-node test_mod.mjs
-herdr-app check "$PWD/herdr/sshift"
-```
-
-The Python PTY test uses a temporary peer for each agent and needs no
-login. The Rust tests include sparse updates from Codex 0.177.4 and
-Claude Code 2.1.348. When Codex attaches during a synchronized repaint, the relay buffers up to
+When Codex attaches during a synchronized repaint, the relay buffers up to
 64 KiB of initial output for up to 120 ms. It never queues unrecognized
 input for later display. Keys still reach SSH if the local viewer is backed
-up; local previews stop once the output queue is within 16 KiB of 256 KiB
+up. Local previews stop once the output queue is within 16 KiB of 256 KiB
 and stay off until a fresh prompt. Wide text wraps into blank or separator
 rows below the prompt. Incomplete escapes, synchronized updates and a hidden
 cursor keep prediction fail-closed and do not inject overlay bytes. A
@@ -226,3 +218,36 @@ For the plugin, remove only the installed `mods/sshift` folder after all
 entries using it are gone. For a separate CLI installation, also remove
 `~/.local/bin/sshift` if unused. Expired grants in
 `~/.config/sshift/<alias>.tabs/` can be removed.
+
+## Verification
+
+To package the plugin from this directory on an Apple silicon Mac, provide
+the project license and notices for the locked plugin dependencies.
+The plugin build keeps Unicode case matching, whitespace and word boundaries
+for the credential checks. It omits unused regex engines and symbol names.
+The ordinary CLI build retains the default regex features.
+Use a new output filename. The packaging script prints the ZIP's SHA-256.
+
+```sh
+export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=registry --remap-path-prefix=$PWD=sshift"
+cargo build --profile plugin --no-default-features --locked
+cargo test --profile plugin --no-default-features --locked -- --include-ignored
+./package-plugin.sh target/plugin/sshift ../LICENSE THIRD-PARTY-NOTICES.md sshift-herdr.zip
+sh test_plugin.sh "$PWD/sshift-herdr.zip"
+```
+
+Run the full client checks from the source tree.
+
+```sh
+cargo fmt --check
+cargo test --locked -- --include-ignored
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+python3 test_pty.py target/release/sshift
+node test_mod.mjs
+herdr-app check "$PWD/herdr/sshift"
+```
+
+The Python PTY test uses a temporary peer for each agent and needs no
+login. The Rust tests include sparse updates from Codex 0.177.4 and
+Claude Code 2.1.348.
