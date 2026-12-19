@@ -6,9 +6,9 @@
 
 ## CJK benchmarks
 
-**CJK (Korean / Japanese / Chinese)** · The unreleased Rust build previewed all 48 measured inputs across 12 supported samples before the remote echo. The decomposed kana sample waited for the echo. Each connection delivered all 65 inputs byte for byte, including warm-ups. Timing starts after IME composition, conversion and candidate selection.
+**CJK (Korean / Japanese / Chinese)** · The v0.2.3 pre-release Rust build previewed all 48 measured inputs across 12 supported samples before the remote echo. The decomposed kana sample waited for the echo. Each connection delivered all 65 inputs byte for byte, including warm-ups. Timing starts after IME composition, conversion and candidate selection.
 
-### Herdr 개발판과 v0.2.2 비교
+### Herdr v0.2.3 출시 전 빌드와 v0.2.2 비교
 
 같은 SSH 경로에서 v0.2.2와 Rust 개발판을 차례로 실행했다. 각 빌드에서 문자별로 한 번 예열하고 네 번 측정했다. 아래는 중앙값이다. 첫 표시는 미리보기가 있으면 로컬 출력, 없으면 원격 확인 시점이다. 개발판의 원격 확인 시간은 별도로 표시했다.
 

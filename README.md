@@ -2,14 +2,14 @@
 
 You’ve got to try sshift—it’s addictive as hell.
 
-[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.2](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.2)
+[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.3](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.3)
 
 sshift previews typing, clicks, and recently viewed rows while you use Codex, Claude Code, or agy over SSH.
 The remote app receives your original input. Its next screen update replaces the local preview.
 
 In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean syllable was **0.147ms**. The remote acknowledgement took **373.233ms** on the same connection setup.
 
-[CJK benchmarks](BENCHMARKS.md#cjk-benchmarks) · The unreleased Rust client previews committed Korean, Japanese and Chinese text locally. The v0.2.2 downloads preview Hangul only among these scripts.
+[CJK benchmarks](BENCHMARKS.md#cjk-benchmarks) · The v0.2.3 Rust client previews committed Korean, Japanese and Chinese text locally. Your OS handles IME composition and candidate selection.
 
 **Previews are off by default.** Keep them off for passwords, tokens, and verification codes. Prompt detection is still under active development.
 
@@ -17,8 +17,8 @@ In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean
 
 | Where you work | Package | What you get |
 |---|---|---|
-| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
-| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.2/sshift-0.2.2-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
+| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
+| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
 | Linux or macOS with Python | [Python prototype](#python-prototype-for-linux) | Standalone command for typing previews |
 
 Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs share the command name `sshift`. For an existing installation, read the [upgrade guide](rust/README.md#update-or-restore-the-plugin) first.
@@ -28,7 +28,7 @@ Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs s
 Install sshift on the local Mac. The remote host needs Herdr Core and your agent.
 Replace `devbox` with an SSH alias that works with `ssh -oBatchMode=yes devbox true`.
 
-1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.2-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
+1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.3-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
 2. Unzip the file and double-click **sshift/Install.command**. macOS may block an unnotarized download.
 3. In the Herdr command palette, open **sshift · 입력 예측 설정**. Enter `devbox` and choose **머신 추가**.
 4. Start your agent on **sshift-devbox**. If you launched it from a shell, reattach the tab.
@@ -41,9 +41,9 @@ The relay records [local timing and byte counts](rust/README.md#speed-logs) by d
 Save the CLI archive and checksum in one folder. Run these commands there.
 
 ```sh
-shasum -a 256 -c sshift-0.2.2-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.2-macos-arm64.tar.gz &&
-  cd sshift-0.2.2-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.3-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.3-macos-arm64.tar.gz &&
+  cd sshift-0.2.3-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -58,7 +58,7 @@ The Python prototype is a standalone CLI for Linux and macOS. It has no
 Herdr integration. It requires Python 3.11+, Git, pipx and OpenSSH.
 
 ```sh
-pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.2'
+pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.3'
 sshift --help
 ```
 
@@ -87,7 +87,7 @@ To try a locally installed CLI without SSH, run `sshift --predict --local -- cod
 
 - `en` predicts printable ASCII.
 - `ko` predicts ASCII, committed Korean syllables and compatibility jamo.
-- `auto` is the default. In the Rust client on `main`, it adds hiragana, katakana, common Han characters and selected punctuation to `ko`. Herdr uses this mode. The v0.2.2 release uses the same character set as `ko`.
+- `auto` is the default. In the Rust client, it adds hiragana, katakana, common Han characters and selected punctuation to `ko`. Herdr uses this mode.
 
 Your OS handles composition and candidate selection. Precomposed `が` can appear locally. A decomposed sequence such as `か` plus U+3099 waits for remote echo. The relay forwards original
 input bytes even when a preview is unavailable. Prediction depends on the CLI
@@ -106,7 +106,7 @@ sshift --no-predict my-host -- codex
 ```
 
 With prediction enabled, sshift checks visible terminal text for common
-English and Korean credential prompts. The Rust client on `main` also checks for common Japanese and Chinese prompts. It suppresses new previews during
+English and Korean credential prompts. The Rust client also checks for common Japanese and Chinese prompts. It suppresses new previews during
 incomplete screen updates. A matching label in ordinary conversation can
 also suppress previews.
 

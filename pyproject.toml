@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "sshift"
-version = "0.2.2"
+version = "0.2.3"
 description = "Local echo for interactive agent terminals"
 readme = "README.md"
 license = "MIT"
