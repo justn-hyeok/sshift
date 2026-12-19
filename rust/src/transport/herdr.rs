@@ -301,6 +301,14 @@ pub fn run(args: Vec<String>) -> io::Result<i32> {
     let mut result = (|| {
         nonblocking(input.as_raw_fd())?;
         let old = nonblocking(1)?;
+        // Raise this thread to user-interactive QoS so the poll loop keeps UI latency.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let _ = libc::pthread_set_qos_class_self_np(
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                0,
+            );
+        }
         let result = relay(0, 1, input.as_raw_fd(), output.as_raw_fd(), base);
         unsafe {
             libc::fcntl(1, libc::F_SETFL, old);
