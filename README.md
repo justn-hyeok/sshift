@@ -1,5 +1,7 @@
 # sshift
 
+You’ve got to try sshift—it’s addictive as hell.
+
 Under active development · [한국어 안내와 벤치마크](README.ko.md)
 
 Preview typed characters locally while Codex, Claude Code or agy runs over
