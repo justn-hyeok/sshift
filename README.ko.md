@@ -1,6 +1,6 @@
 # sshift
 
-[English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.3](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.3)
+[English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.4](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.4)
 
 [![Linux PTY 영문 입력 중앙값](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [벤치마크 실행](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
 
@@ -14,7 +14,7 @@ SSH로 Codex, Claude Code, agy를 사용할 때 원격 응답을 기다리는 �
 
 [출시 전 벤치마크](BENCHMARKS.md)에서 한글 한 글자의 미리보기 중앙값은 **0.147ms**, 원격 확인 중앙값은 **373.233ms**였다.
 
-[한중일 확정 문자 비교](BENCHMARKS.md#cjk-benchmarks) · v0.2.3 Rust 버전은 한글과 일본어 가나, 한자, 일부 문장부호를 로컬에 먼저 표시한다.
+[한중일 확정 문자 비교](BENCHMARKS.md#cjk-benchmarks) · v0.2.4 Rust 버전은 한글과 일본어 가나, 한자, 일부 문장부호를 로컬에 먼저 표시한다.
 
 **미리보기는 기본으로 꺼져 있다.** 비밀번호나 토큰을 입력하기 전에 허용을 취소한다. 화면만으로 숨김 입력을 항상 감지할 수는 없다.
 
@@ -22,8 +22,8 @@ SSH로 Codex, Claude Code, agy를 사용할 때 원격 응답을 기다리는 �
 
 | 사용 환경 | 다운로드 | 설치 항목 |
 |---|---|---|
-| Apple Silicon Mac에서 Herdr 사용 | [플러그인 ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-herdr-macos-arm64.zip.sha256) | 실행 파일을 포함한 플러그인 |
-| Apple Silicon Mac에서 터미널 사용 | [CLI 압축 파일](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.3/sshift-0.2.3-macos-arm64.tar.gz.sha256) | `sshift` 명령과 이 명령을 사용하는 플러그인 |
+| Apple Silicon Mac에서 Herdr 사용 | [플러그인 ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.4/sshift-0.2.4-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.4/sshift-0.2.4-herdr-macos-arm64.zip.sha256) | 실행 파일을 포함한 플러그인 |
+| Apple Silicon Mac에서 터미널 사용 | [CLI 압축 파일](https://github.com/justn-hyeok/sshift/releases/download/v0.2.4/sshift-0.2.4-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.4/sshift-0.2.4-macos-arm64.tar.gz.sha256) | `sshift` 명령과 이 명령을 사용하는 플러그인 |
 | Linux 또는 macOS에서 Python 사용 | [Python 설치 안내](README.md#python-prototype-for-linux) | 독립 실행형 타이핑 미리보기 |
 
 Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Python은 명령 이름이 같다. 한 환경에는 한 가지 방법으로만 설치한다.
@@ -33,7 +33,7 @@ Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Pyt
 로컬 Mac에만 sshift를 설치한다. 원격에는 Herdr Core와 사용할 에이전트가 필요하다. 예시의 `devbox`는 본인의 SSH 별칭으로 바꾼다.
 
 1. `ssh -oBatchMode=yes devbox true`가 암호 입력 없이 성공하는지 확인한다.
-2. ZIP과 체크섬을 같은 폴더에 저장한다. 그 폴더에서 `shasum -a 256 -c sshift-0.2.3-herdr-macos-arm64.zip.sha256`을 실행해 `OK`를 확인한다.
+2. ZIP과 체크섬을 같은 폴더에 저장한다. 그 폴더에서 `shasum -a 256 -c sshift-0.2.4-herdr-macos-arm64.zip.sha256`을 실행해 `OK`를 확인한다.
 3. 압축을 풀고 **sshift/Install.command**를 더블클릭한다. macOS가 공증되지 않은 파일을 차단할 수 있다.
 4. Herdr 명령 팔레트에서 **sshift · 입력 예측 설정**을 연다. `devbox`를 입력하고 **머신 추가**를 누른다.
 5. 새 머신 **sshift-devbox**에서 에이전트를 실행한다. 셸에서 시작했다면 탭을 다시 연결한다. 기존 머신의 탭은 원래 연결을 유지한다.
@@ -48,9 +48,9 @@ Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Pyt
 CLI 압축 파일과 체크섬을 받은 폴더에서 실행한다.
 
 ```sh
-shasum -a 256 -c sshift-0.2.3-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.3-macos-arm64.tar.gz &&
-  cd sshift-0.2.3-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.4-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.4-macos-arm64.tar.gz &&
+  cd sshift-0.2.4-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -66,7 +66,7 @@ sshift --no-predict devbox -- agy
 
 운영체제에서 조합과 후보 선택을 마친 글자부터 미리 보여준다. 일본어와 중국어는 기본 언어 설정인 `auto`로 사용한다. Herdr도 이 설정을 쓴다. `が`는 바로 표시하고, `か`와 탁점(U+3099)을 한꺼번에 보내면 원격 응답을 기다린다.
 
-**Rust 개발판** · 기본 언어 설정 `auto`에서 프랑스어·독일어·스페인어·포르투갈어·러시아어·우크라이나어·그리스어·베트남어·태국어도 [미리 볼 수 있다](BENCHMARKS.md#multilingual-input). v0.2.3 다운로드에는 이 변경이 포함되지 않는다.
+**Rust v0.2.4** · 기본 언어 설정 `auto`에서 프랑스어·독일어·스페인어·포르투갈어·러시아어·우크라이나어·그리스어·베트남어·태국어도 [미리 볼 수 있다](BENCHMARKS.md#multilingual-input).
 
 줄이 바뀌어도 `กิ้`의 모음과 성조는 자음과 함께 표시한다. 결합 부호가 단독으로 오거나 한 글자에 네 개 이상 붙으면 원격 표시를 기다린다. 원격 편집기가 한 번에 부호 하나만 지우면 다음 응답에서 미리보기를 바로잡는다.
 

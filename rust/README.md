@@ -210,7 +210,7 @@ to undo its highlight. Enter can reuse the separator above the prompt
 shortcuts, even when only the colors change. The markers acknowledge
 local input. Only the remote application can confirm the action.
 
-For tracked Herdr preview channels, the development build streams DATA
+For tracked Herdr preview channels, sshift streams DATA
 frames larger than 64 KiB as bytes arrive. Between reads, the relay can
 forward keys to SSH. It clears any overlay and suspends prediction during
 the frame. The terminal parser keeps tracking escape sequences and text.

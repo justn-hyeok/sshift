@@ -205,9 +205,9 @@ python3 rust/bench_flood.py rust/target/release/sshift --output flood.json
 
 ## Multilingual input
 
-The Rust development build previewed all 60 measured samples before the remote response. Each sample was sent as one UTF-8 input event. The times below are medians for the whole sample. They exclude IME composition and physical display latency.
+The pre-release Rust build tested for v0.2.4 previewed all 60 measured samples before the remote response. Each sample was sent as one UTF-8 input event. The times below are medians for the whole sample. They exclude IME composition and physical display latency.
 
-같은 SSH 경로에서 v0.2.3 플러그인과 개발판을 한 번씩 실행했다. 한 번에 표본 전체를 입력하고 원격 확인 전에 같은 문자열이 출력되는지 검사했다. 표본마다 1회 예열하고 4회 측정했다. 각 연결에서 예열을 포함한 75건이 모두 원격에 원본 그대로 도착했다.
+같은 SSH 경로에서 v0.2.3 플러그인과 v0.2.4 출시 전 빌드를 한 번씩 실행했다. 한 번에 표본 전체를 입력하고 원격 확인 전에 같은 문자열이 출력되는지 검사했다. 표본마다 1회 예열하고 4회 측정했다. 각 연결에서 예열을 포함한 75건이 모두 원격에 원본 그대로 도착했다.
 
 | 언어 | 입력 | v0.2.3 첫 표시 (ms) | 개발판 미리보기 (ms) | 개발판 원격 확인 (ms) |
 |---|---|---:|---:|---:|
