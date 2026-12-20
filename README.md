@@ -15,7 +15,25 @@ In a [pre-release benchmark](BENCHMARKS.md), the median time to preview a Korean
 
 **Previews are off by default.** Keep them off for passwords, tokens, and verification codes. Prompt detection is still under active development.
 
-## Choose one installation
+## Install with Homebrew on Apple silicon
+
+```sh
+brew install justn-hyeok/tap/sshift
+sshift --version
+```
+
+Upgrade with `brew update && brew upgrade sshift`. Check `type -a sshift` if an older manual install still runs. Back up an existing plugin before switching.
+
+For Herdr, link the included plugin once. This leaves an existing plugin in place.
+
+```sh
+mods="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods"
+mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
+```
+
+Continue at [Herdr step 3](#start-in-herdr) or [start a CLI session](#first-cli-session). To remove the package, unlink only the plugin symlink you created, then run `brew uninstall sshift`.
+
+## Manual downloads
 
 | Where you work | Package | What you get |
 |---|---|---|
@@ -38,7 +56,7 @@ Replace `devbox` with an SSH alias that works with `ssh -oBatchMode=yes devbox t
 
 The relay records [local timing and byte counts](rust/README.md#speed-logs) by default. Select **속도 로그 끄기** to stop recording.
 
-## Install the standalone CLI on Apple silicon
+## Manual CLI installation on Apple silicon
 
 Save the CLI archive and checksum in one folder. Run these commands there.
 

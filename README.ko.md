@@ -18,7 +18,25 @@ SSH로 Codex, Claude Code, agy를 사용할 때 원격 응답을 기다리는 �
 
 **미리보기는 기본으로 꺼져 있다.** 비밀번호나 토큰을 입력하기 전에 허용을 취소한다. 화면만으로 숨김 입력을 항상 감지할 수는 없다.
 
-## 설치 방법 선택
+## Apple Silicon Mac 권장 설치 방법 · Homebrew
+
+```sh
+brew install justn-hyeok/tap/sshift
+sshift --version
+```
+
+업데이트는 `brew update && brew upgrade sshift`로 한다. 수동 설치한 버전이 계속 실행되면 `type -a sshift`로 경로를 확인한다. 기존 플러그인은 전환 전에 백업한다.
+
+Herdr를 쓴다면 포함된 플러그인을 한 번만 연결한다. 기존 플러그인이 있으면 덮어쓰지 않는다.
+
+```sh
+mods="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods"
+mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
+```
+
+아래 Herdr 안내의 ZIP 설치 단계는 건너뛴다. 삭제할 때는 직접 만든 플러그인 심볼릭 링크만 해제한 뒤 `brew uninstall sshift`를 실행한다.
+
+## 수동 다운로드
 
 | 사용 환경 | 다운로드 | 설치 항목 |
 |---|---|---|
@@ -45,7 +63,7 @@ Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Pyt
 
 ## 터미널에서 시작하기
 
-CLI 압축 파일과 체크섬을 받은 폴더에서 실행한다.
+수동 설치를 선택했다면 CLI 압축 파일과 체크섬을 받은 폴더에서 실행한다.
 
 ```sh
 shasum -a 256 -c sshift-0.2.4-macos-arm64.tar.gz.sha256 &&

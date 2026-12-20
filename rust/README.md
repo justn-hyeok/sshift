@@ -4,7 +4,9 @@ The Rust client runs on the Mac where you type. Herdr Core and the agent
 run on the SSH host. The remote host does not need sshift. The standalone
 CLI also runs without Herdr.
 
-## Install the Herdr plugin on Apple silicon
+On Apple silicon, [install with Homebrew](https://github.com/justn-hyeok/sshift#install-with-homebrew-on-apple-silicon) for the CLI and optional Herdr plugin.
+
+## Manual Herdr plugin installation on Apple silicon
 
 Use these steps for the plugin ZIP. For the CLI archive, follow [Standalone examples](#standalone-examples).
 
