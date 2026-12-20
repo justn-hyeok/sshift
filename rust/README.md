@@ -216,6 +216,12 @@ forward keys to SSH. It clears any overlay and suspends prediction during
 the frame. The terminal parser keeps tracking escape sequences and text.
 A recognized, safe prompt is required before previews resume.
 
+During a burst of small incoming frames, the relay checks for local input
+after at most eight complete frames. If more frames are waiting to be
+parsed, it forwards keys and suspends previews until a fresh prompt.
+After 10,000 ms without I/O, the relay releases empty buffers and queues
+that grew to at least 1 MiB. The allocator can keep those pages resident.
+
 On untracked nonzero channels, the relay forwards the original DATA header
 as soon as it validates the length of a frame larger than 64 KiB. It passes
 the body through unchanged. Keys can still reach SSH while the body is in
@@ -273,7 +279,7 @@ To package the plugin from this directory on an Apple silicon Mac, provide
 the project license and notices for the locked plugin dependencies.
 The plugin build keeps Unicode case matching, whitespace and word boundaries
 for the credential checks. It omits unused regex engines and symbol names.
-The ordinary CLI build retains the default regex features.
+The ordinary CLI release also strips symbols and retains the default regex features.
 Use a new output filename. The packaging script prints the ZIP's SHA-256.
 
 ```sh

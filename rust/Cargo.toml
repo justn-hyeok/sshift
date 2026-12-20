@@ -16,9 +16,11 @@ signal-hook = "0.3"
 unicode-width = "0.2"
 vt100 = "0.16"
 
+[profile.release]
+strip = "symbols"
+
 [profile.plugin]
 inherits = "release"
 lto = true
 codegen-units = 1
-strip = "symbols"
 opt-level = "s"

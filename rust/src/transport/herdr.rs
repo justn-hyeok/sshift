@@ -128,6 +128,35 @@ fn shutdown(
     }
 }
 
+const RECLAIM_CAPACITY: usize = 1 << 20;
+const IDLE_RECLAIM: Duration = Duration::from_secs(10);
+
+fn idle_reclaim_due(polled: i32, idle_since: Instant, poll_end: Instant) -> bool {
+    polled == 0 && poll_end.saturating_duration_since(idle_since) >= IDLE_RECLAIM
+}
+
+fn reclaim_idle(
+    bufs: &mut [Vec<u8>; 2],
+    incoming_off: &mut usize,
+    local: &mut Queue,
+    remote: &mut Queue,
+) {
+    if *incoming_off == bufs[1].len() {
+        bufs[1].clear();
+        *incoming_off = 0;
+    }
+    for buf in bufs.iter_mut() {
+        if buf.is_empty() && buf.capacity() >= RECLAIM_CAPACITY {
+            buf.shrink_to_fit();
+        }
+    }
+    for q in [local, remote] {
+        if q.is_empty() && q.capacity() >= RECLAIM_CAPACITY {
+            q.shrink_to_fit();
+        }
+    }
+}
+
 fn relay(
     local_in: RawFd,
     local_out: RawFd,
@@ -141,6 +170,7 @@ fn relay(
     let mut incoming_off = 0;
     let mut eof = false;
     let mut bytes = [0u8; 65536];
+    let mut idle_since: Option<Instant> = None;
     loop {
         if eof && !link.pending() && link.local.is_empty() {
             link.flush_snapshots();
@@ -169,7 +199,8 @@ fn relay(
             until.saturating_duration_since(now).as_millis() as i32 + 1
         };
         let poll_start = Instant::now();
-        if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
+        let polled = unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) };
+        if polled < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
                 continue;
@@ -177,6 +208,17 @@ fn relay(
             return Err(err);
         }
         let poll_end = Instant::now();
+        if idle_since.is_some_and(|t| idle_reclaim_due(polled, t, poll_end)) {
+            reclaim_idle(
+                &mut buf,
+                &mut incoming_off,
+                &mut link.local,
+                &mut link.remote,
+            );
+        }
+        if polled != 0 || idle_since.is_none() {
+            idle_since = Some(poll_end);
+        }
         let ready_at = input_ready(fds[0].revents).then_some(poll_end);
         if !link.local.is_empty() {
             flush(local_out, &mut link.local)?;
@@ -597,6 +639,82 @@ mod tests {
             busy_duration(base, poll_start, poll_end, done),
             Duration::from_millis(7)
         );
+    }
+
+    fn backing(bufs: &[Vec<u8>; 2], local: &Queue, remote: &Queue) -> usize {
+        bufs.iter().map(Vec::capacity).sum::<usize>() + local.capacity() + remote.capacity()
+    }
+
+    #[test]
+    fn idle_reclaim_waits_ten_seconds_without_poll_activity() {
+        let idle = Instant::now();
+        let almost = idle + Duration::from_secs(10) - Duration::from_nanos(1);
+        let due = idle + Duration::from_secs(10);
+        assert!(!idle_reclaim_due(0, idle, almost));
+        assert!(idle_reclaim_due(0, idle, due));
+        assert!(!idle_reclaim_due(1, idle, due));
+        assert!(!idle_reclaim_due(4, idle, due + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn idle_reclaim_releases_large_empty_storage() {
+        let mut bufs = [
+            Vec::<u8>::with_capacity(RECLAIM_CAPACITY),
+            Vec::<u8>::with_capacity(RECLAIM_CAPACITY),
+        ];
+        let mut incoming_off = 0;
+        let mut local: Queue = Queue::with_capacity(RECLAIM_CAPACITY);
+        let mut remote: Queue = Queue::with_capacity(RECLAIM_CAPACITY);
+        let before = backing(&bufs, &local, &remote);
+        reclaim_idle(&mut bufs, &mut incoming_off, &mut local, &mut remote);
+        let after = backing(&bufs, &local, &remote);
+        assert!(before - after >= RECLAIM_CAPACITY);
+        assert!(bufs.iter().all(|buf| buf.capacity() < RECLAIM_CAPACITY));
+        assert!(local.capacity() < RECLAIM_CAPACITY);
+        assert!(remote.capacity() < RECLAIM_CAPACITY);
+        assert_eq!(incoming_off, 0);
+    }
+
+    #[test]
+    fn idle_reclaim_keeps_occupied_bytes() {
+        let mut bufs = [
+            Vec::with_capacity(RECLAIM_CAPACITY),
+            Vec::with_capacity(RECLAIM_CAPACITY),
+        ];
+        bufs[0].extend_from_slice(b"keys");
+        bufs[1].extend_from_slice(b"partial");
+        let mut local: Queue = Queue::with_capacity(RECLAIM_CAPACITY);
+        local.extend([1u8, 2]);
+        let mut remote: Queue = Queue::with_capacity(RECLAIM_CAPACITY);
+        remote.extend([3u8, 4]);
+        let mut incoming_off = 3;
+        let before = backing(&bufs, &local, &remote);
+        reclaim_idle(&mut bufs, &mut incoming_off, &mut local, &mut remote);
+        assert_eq!(backing(&bufs, &local, &remote), before);
+        assert_eq!(bufs[0].as_slice(), b"keys");
+        assert_eq!(bufs[1].as_slice(), b"partial");
+        assert_eq!(incoming_off, 3);
+        assert_eq!(local.iter().copied().collect::<Vec<_>>(), vec![1u8, 2]);
+        assert_eq!(remote.iter().copied().collect::<Vec<_>>(), vec![3u8, 4]);
+        assert!(bufs.iter().all(|buf| buf.capacity() >= RECLAIM_CAPACITY));
+        assert!(local.capacity() >= RECLAIM_CAPACITY);
+        assert!(remote.capacity() >= RECLAIM_CAPACITY);
+    }
+
+    #[test]
+    fn idle_reclaim_resets_consumed_incoming_cursor() {
+        let mut bufs = [Vec::new(), Vec::with_capacity(RECLAIM_CAPACITY)];
+        bufs[1].extend_from_slice(b"done");
+        let mut incoming_off = 4;
+        let mut local: Queue = Queue::new();
+        let mut remote: Queue = Queue::new();
+        let before = backing(&bufs, &local, &remote);
+        reclaim_idle(&mut bufs, &mut incoming_off, &mut local, &mut remote);
+        let after = backing(&bufs, &local, &remote);
+        assert!(bufs[1].is_empty());
+        assert_eq!(incoming_off, 0);
+        assert!(before - after >= RECLAIM_CAPACITY);
+        assert!(bufs[1].capacity() < RECLAIM_CAPACITY);
     }
 
     #[test]
