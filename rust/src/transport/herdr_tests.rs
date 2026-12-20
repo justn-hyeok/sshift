@@ -537,6 +537,91 @@ fn active_wheel_split_synchronized_repaint_does_not_flash() {
     assert_eq!(link.remote, expected);
 }
 
+fn ready_preview(link: &mut Link) {
+    let prompt = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.remote.clear();
+}
+
+fn assert_held_sync_ack(link: &mut Link, parts: &[&str]) {
+    let ack = parts.concat();
+    for part in &parts[..parts.len() - 1] {
+        link.frame(true, 2, DATA, part.as_bytes());
+        assert!(link.local.is_empty(), "partial synchronized ack flashed");
+    }
+    link.frame(true, 2, DATA, parts[parts.len() - 1].as_bytes());
+    let out = test_terminal_data(&link.local);
+    assert_eq!(
+        out.windows(ack.len())
+            .filter(|w| *w == ack.as_bytes())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn typing_then_split_synchronized_ack_does_not_flash_undo() {
+    let open = "\x1b[?2026h";
+    let close = "\x1b[?2026l";
+    let body = "\x1b[2J\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ a";
+    let whole = format!("{open}{body}{close}");
+    for split in [2, 3] {
+        let mut link = Link::default();
+        let _grant = attach(&mut link);
+        ready_preview(&mut link);
+        link.frame(false, 2, DATA, b"a");
+        assert!(!link.local.is_empty());
+        link.local.clear();
+        link.remote.clear();
+        if split == 2 {
+            assert_held_sync_ack(&mut link, &[&whole[..whole.len() - close.len()], close]);
+        } else {
+            let rest = &whole[open.len()..whole.len() - close.len()];
+            assert_held_sync_ack(&mut link, &[open, rest, close]);
+        }
+    }
+}
+
+#[test]
+fn click_then_split_synchronized_ack_does_not_flash_undo() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"\x1b[<0;3;3M");
+    assert!(!link.local.is_empty());
+    assert!(link.views[&2].preview.as_ref().unwrap().restoring());
+    link.local.clear();
+    link.remote.clear();
+    let close = "\x1b[?2026l";
+    let ack = format!(
+        "\x1b[?2026h\x1b[2J\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ {close}"
+    );
+    assert_held_sync_ack(&mut link, &[&ack[..ack.len() - close.len()], close]);
+}
+
+#[test]
+fn ack_without_restore_and_partial_utf8_are_not_held() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    ready_preview(&mut link);
+    link.frame(true, 2, DATA, b"\x1b[?2026h\x1b[2J");
+    assert!(
+        !link.local.is_empty(),
+        "synchronized data held without a restore"
+    );
+    link.frame(true, 2, DATA, "\x1b[4;1H❯ \x1b[?2026l".as_bytes());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"a");
+    link.local.clear();
+    link.remote.clear();
+    link.frame(true, 2, DATA, b"\xe2");
+    assert!(
+        !link.local.is_empty(),
+        "partial UTF-8 held without synchronization"
+    );
+}
+
 #[test]
 fn stalled_partial_ack_flushes_once_and_forwards_key() {
     let mut link = Link::default();

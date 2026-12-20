@@ -256,14 +256,17 @@ impl Link {
                     return send(dest, ch, kind, data);
                 }
                 if incoming {
+                    let restoring = p.restoring();
                     let rendered = p.screen(data);
-                    // Hold viewer output across a first Codex paint or a split
-                    // wheel repaint. Parse immediately; never hold keys.
+                    // Hold viewer output across a first Codex paint, a split
+                    // wheel repaint or a synchronized repaint that undoes the
+                    // preview. Parse immediately; never hold keys or non-sync data.
                     let room =
                         view.held.as_ref().map_or(0, |(_, b, _)| b.len()) + rendered.len() <= 65536;
                     if room
                         && ((view.first_paint && view.agent == Agent::Codex && p.synchronizing())
-                            || (p.painted_wheel() && p.incomplete()))
+                            || (p.painted_wheel() && p.incomplete())
+                            || (p.synchronizing() && (restoring || view.held.is_some())))
                     {
                         let (_, bytes, original) = view.held.get_or_insert_with(|| {
                             (Instant::now() + Duration::from_millis(120), Vec::new(), 0)

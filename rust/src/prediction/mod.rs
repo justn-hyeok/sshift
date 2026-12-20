@@ -373,6 +373,10 @@ impl Preview {
         self.frame.sync
     }
 
+    pub fn restoring(&self) -> bool {
+        !self.restore.is_empty()
+    }
+
     pub fn incomplete(&self) -> bool {
         self.frame.sync || !matches!(self.frame.control, Control::Text)
     }

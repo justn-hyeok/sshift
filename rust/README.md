@@ -237,6 +237,15 @@ It uses only rows already seen on that channel. Prepared output and restore
 bytes share a 64 KiB budget per preview. New remote output invalidates them.
 Longer moves and cache misses use the regular row renderer.
 
+When a remote synchronized update starts while a typing, Backspace,
+Enter or click preview is visible, the Herdr relay groups the undo and
+the repaint in one viewer frame. This prevents the viewer from receiving
+an intermediate frame that erases the preview before the remote echo.
+The relay releases the group when synchronization ends, at 64 KiB or
+after 120 ms, whichever comes first. It still forwards keys immediately.
+If the opening control sequence itself is split, the first fragment can
+reach the viewer before synchronization is recognized.
+
 While a wheel preview is visible, the Herdr relay parses incoming output
 immediately. If a synchronized repaint, control sequence or UTF-8 character
 spans messages, the relay groups the restore and repaint for the viewer.
