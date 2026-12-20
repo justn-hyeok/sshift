@@ -631,6 +631,19 @@ fn first_wheel_restores_fresh_styled_transcript_exactly() {
 }
 
 #[test]
+fn paint_row_prefixes_match_format_at_boundaries() {
+    let payload = b"\x1b[1;32mok\x1b[m";
+    for n in [1u32, 9, 10, 99, 100, 512, 65535, 65536] {
+        let row = (n - 1) as u16;
+        let mut got = Vec::new();
+        Preview::paint_row(&mut got, row, payload);
+        let mut expected = format!("\x1b[{n};1H\x1b[m\x1b[2K").into_bytes();
+        expected.extend_from_slice(payload);
+        assert_eq!(got, expected, "row {row}");
+    }
+}
+
+#[test]
 fn style_change_invalidates_cached_wheel_restore() {
     let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
     let mut display = Parser::new(10, 80, 0);

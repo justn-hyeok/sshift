@@ -3,6 +3,35 @@ use super::Preview;
 use std::sync::LazyLock;
 use std::time::Instant;
 
+fn sgr_coord(data: &[u8]) -> Option<(u16, &[u8])> {
+    let mut n = 0u16;
+    let mut i = 0;
+    while i < data.len() && data[i].is_ascii_digit() {
+        n = n.checked_mul(10)?.checked_add(u16::from(data[i] - b'0'))?;
+        i += 1;
+    }
+    if i == 0 || n == 0 {
+        None
+    } else {
+        Some((n, &data[i..]))
+    }
+}
+
+fn sgr_wheel(data: &[u8]) -> Option<(bool, u16)> {
+    let rest = data.strip_prefix(b"\x1b[<6")?;
+    let (&btn, rest) = rest.split_first()?;
+    let up = match btn {
+        b'4' => true,
+        b'5' => false,
+        _ => return None,
+    };
+    let rest = rest.strip_prefix(b";")?;
+    let (_, rest) = sgr_coord(rest)?;
+    let rest = rest.strip_prefix(b";")?;
+    let (y, rest) = sgr_coord(rest)?;
+    (rest == b"M").then_some((up, y))
+}
+
 static REPORT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     regex::bytes::Regex::new(concat!(
         r"(?-u)\x1b(?:\[(?:[IO]|<[0-9]+;[0-9]+;[0-9]+[Mm]|M...|",
@@ -42,6 +71,14 @@ impl Preview {
             prefix.extend_from_slice(data);
             &prefix
         };
+        if self.pending.keys.is_empty() {
+            if let Some((up, y)) = sgr_wheel(data) {
+                self.click = None;
+                self.wheel(up, y - 1);
+                self.gesture_until = Some(Instant::now() + super::GESTURE);
+                return self.show(None);
+            }
+        }
         if let Some(part) = PARTIAL_MOUSE.find(data) {
             if part.len() <= 64 {
                 self.fragments.mouse.extend_from_slice(part.as_bytes());
@@ -121,5 +158,31 @@ impl Preview {
             out.extend(self.paint_gesture());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgr_wheel_accepts_both_directions() {
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;2M"), Some((true, 2)));
+        assert_eq!(sgr_wheel(b"\x1b[<65;3;4M"), Some((false, 4)));
+        assert_eq!(sgr_wheel(b"\x1b[<64;65535;65535M"), Some((true, 65535)));
+    }
+
+    #[test]
+    fn sgr_wheel_rejects_invalid_and_concatenated() {
+        assert_eq!(sgr_wheel(b"\x1b[<64;0;1M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;0M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;-1;1M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;+1;1M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;65536;1M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;65536M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;1M\x1b[<64;1;1M"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;1m"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<64;1;1"), None);
+        assert_eq!(sgr_wheel(b"\x1b[<0;1;1M"), None);
     }
 }

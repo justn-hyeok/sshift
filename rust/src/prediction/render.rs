@@ -15,6 +15,24 @@ fn background(color: Color) -> String {
     }
 }
 
+fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&digits[i..]);
+}
+
+fn paint_capacity(rows: &[Vec<u8>]) -> usize {
+    64 + rows.iter().map(|row| row.len() + 17).sum::<usize>()
+}
+
 impl Preview {
     fn finish_restore(&self, restore: &mut Vec<u8>) {
         let s = self.parser.screen();
@@ -45,7 +63,7 @@ impl Preview {
         {
             return None;
         }
-        let mut restore = Vec::new();
+        let mut restore = Vec::with_capacity(paint_capacity(&self.transcript));
         for (r, bytes) in self.transcript.iter().enumerate() {
             Self::paint_row(&mut restore, r as u16, bytes);
         }
@@ -76,6 +94,9 @@ impl Preview {
             }
             let mut out = std::mem::take(&mut self.restore);
             self.painted_scroll = None;
+            if out.is_empty() {
+                return self.paint_gesture();
+            }
             out.extend(self.paint_gesture());
             return out;
         }
@@ -143,7 +164,7 @@ impl Preview {
         changed
     }
 
-    fn wheel(&mut self, up: bool, row: u16) {
+    pub(super) fn wheel(&mut self, up: bool, row: u16) {
         let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
         let end = first.saturating_sub(1);
         let (_, cols) = self.parser.screen().size();
@@ -180,8 +201,10 @@ impl Preview {
         self.nudge = Some(up);
     }
 
-    fn paint_row(paint: &mut Vec<u8>, row: u16, bytes: &[u8]) {
-        paint.extend(format!("\x1b[{};1H\x1b[m\x1b[2K", row + 1).bytes());
+    pub(super) fn paint_row(paint: &mut Vec<u8>, row: u16, bytes: &[u8]) {
+        paint.extend_from_slice(b"\x1b[");
+        push_decimal(paint, u32::from(row) + 1);
+        paint.extend_from_slice(b";1H\x1b[m\x1b[2K");
         paint.extend_from_slice(bytes);
     }
 
@@ -259,17 +282,20 @@ impl Preview {
             if self.transcript.len() == height {
                 let first_view = self.painted_scroll.is_none();
                 let prev = self.painted_scroll.unwrap_or(0);
-                for i in 0..height {
-                    let new = self.scrolled_row(self.scroll, i);
-                    if new == self.scrolled_row(prev, i) {
-                        continue;
+                if self.scroll != prev {
+                    paint.reserve(paint_capacity(&self.transcript));
+                    for i in 0..height {
+                        let new = self.scrolled_row(self.scroll, i);
+                        if new == self.scrolled_row(prev, i) {
+                            continue;
+                        }
+                        let Some(row) = new else {
+                            continue;
+                        };
+                        Self::paint_row(&mut paint, i as u16, row);
+                        top = top.min(i as u16);
+                        bottom = bottom.max(i as u16);
                     }
-                    let Some(row) = new else {
-                        continue;
-                    };
-                    Self::paint_row(&mut paint, i as u16, row);
-                    top = top.min(i as u16);
-                    bottom = bottom.max(i as u16);
                 }
                 self.painted_scroll = Some(self.scroll);
                 if first_view {
