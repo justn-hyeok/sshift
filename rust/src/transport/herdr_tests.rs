@@ -757,7 +757,7 @@ fn large_preview_data_streams_across_reads_with_credit() {
 }
 
 #[test]
-fn unknown_and_control_large_data_wait_for_the_complete_frame() {
+fn large_control_waits_while_unknown_data_streams() {
     let mut link = Link::default();
     link.parse(
         true,
@@ -765,22 +765,137 @@ fn unknown_and_control_large_data_wait_for_the_complete_frame() {
     )
     .unwrap();
     link.local.clear();
-    for ch in [0u32, 7] {
-        let payload = vec![b'y'; STREAM + 4];
-        let wire = frame_bytes(ch, DATA, &payload);
-        let mut buf = wire[..9 + 50].to_vec();
-        link.parse(true, &mut buf).unwrap();
-        assert_eq!(buf.len(), 9 + 50);
-        assert!(link.local.is_empty());
-        assert!(link.continuation.is_none());
-        buf.extend_from_slice(&wire[9 + 50..]);
-        link.parse(true, &mut buf).unwrap();
-        assert!(buf.is_empty());
-        let mut expected = Queue::new();
-        send(&mut expected, ch, DATA, &payload);
-        assert_eq!(link.local, expected);
-        link.local.clear();
+    let payload = vec![b'y'; STREAM + 4];
+    let wire = frame_bytes(0, DATA, &payload);
+    let mut buf = wire[..9 + 50].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert_eq!(buf.len(), 9 + 50);
+    assert!(link.local.is_empty());
+    assert!(link.continuation.is_none());
+    buf.extend_from_slice(&wire[9 + 50..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    let mut expected = Queue::new();
+    send(&mut expected, 0, DATA, &payload);
+    assert_eq!(link.local, expected);
+
+    link.local.clear();
+    let payload = vec![b'y'; STREAM + 4];
+    let wire = frame_bytes(7, DATA, &payload);
+    let mut buf = wire[..9 + 50].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(link.local.make_contiguous(), &wire[..9 + 50]);
+    assert!(link.continuation.is_none());
+    buf.extend_from_slice(&wire[9 + 50..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(link.local.make_contiguous(), wire.as_slice());
+}
+
+#[test]
+fn unknown_large_data_streams_header_then_body_around_view_input() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let prompt = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.remote.clear();
+    let payload = vec![b'y'; STREAM + 4];
+    let mut wire = frame_bytes(7, DATA, &payload);
+    let following = frame_bytes(7, DATA, b"next");
+    wire.extend(&following);
+    let mut buf = wire[..9].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(link.local.make_contiguous(), &wire[..9]);
+    assert!(link.continuation.is_none());
+    link.parse(true, &mut Vec::new()).unwrap();
+    assert_eq!(link.local.make_contiguous(), &wire[..9]);
+    link.frame(false, 2, DATA, b"ab");
+    assert_eq!(link.local.make_contiguous(), &wire[..9]);
+    let mut expected_remote = Queue::new();
+    send(&mut expected_remote, 2, DATA, b"ab");
+    assert_eq!(link.remote, expected_remote);
+    link.frame(false, 7, CREDIT, &10u32.to_le_bytes());
+    send(&mut expected_remote, 7, CREDIT, &10u32.to_le_bytes());
+    assert_eq!(link.remote, expected_remote);
+    assert_eq!(link.local.make_contiguous(), &wire[..9]);
+    buf.extend_from_slice(&wire[9..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(link.local.make_contiguous(), wire.as_slice());
+}
+
+#[test]
+fn unknown_truncated_raw_frame_gets_no_extra_bytes() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let payload = vec![b'y'; STREAM + 4];
+    let wire = frame_bytes(7, DATA, &payload);
+    let mut buf = wire[..9 + 20].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert_eq!(link.local.make_contiguous(), &wire[..9 + 20]);
+    link.views.get_mut(&2).unwrap().held = Some((Instant::now(), b"held-restore".to_vec(), 4));
+    let later = Instant::now() + Duration::from_secs(2);
+    link.tick(later, later);
+    link.flush_snapshots();
+    assert_eq!(link.local.make_contiguous(), &wire[..9 + 20]);
+    buf.extend_from_slice(&wire[9 + 20..]);
+    link.parse(true, &mut buf).unwrap();
+    let local = link.local.make_contiguous();
+    assert_eq!(&local[..wire.len()], wire.as_slice());
+    assert!(local[wire.len()..]
+        .windows(b"held-restore".len())
+        .any(|w| w == b"held-restore"));
+}
+
+#[test]
+fn unknown_large_data_still_rejects_oversize() {
+    let mut link = Link::default();
+    link.framed[1] = true;
+    let mut buf = Vec::new();
+    buf.extend(7u32.to_le_bytes());
+    buf.push(DATA);
+    buf.extend(((LIMIT + 1) as u32).to_le_bytes());
+    buf.extend_from_slice(&[0; 32]);
+    assert!(link.parse(true, &mut buf).is_err());
+    assert!(link.local.is_empty());
+}
+
+#[test]
+fn unknown_large_data_counts_in_incoming_batch() {
+    let mut link = Link::default();
+    link.parse(
+        true,
+        &mut b"{\"id\":1,\"result\":{\"framed\":true}}\n".to_vec(),
+    )
+    .unwrap();
+    link.local.clear();
+    let payload = vec![b'y'; STREAM + 4];
+    let large = frame_bytes(7, DATA, &payload);
+    let mut buf = Vec::new();
+    for i in 0..INCOMING_BATCH {
+        buf.extend(frame_bytes(7, DATA, &[i as u8]));
     }
+    buf.extend(&large);
+    let mut off = 0;
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(link.pending());
+    assert_eq!(
+        link.local.len(),
+        INCOMING_BATCH * frame_bytes(7, DATA, &[0]).len()
+    );
+    while link.pending() {
+        let before = off;
+        link.parse_incoming(&buf, &mut off).unwrap();
+        assert!(off > before);
+    }
+    assert_eq!(off, buf.len());
+    let start = link.local.len() - large.len();
+    assert_eq!(&link.local.make_contiguous()[start..], large.as_slice());
 }
 
 #[test]

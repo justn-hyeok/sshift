@@ -20,11 +20,23 @@ pub(super) const REMOTE_LIMIT: usize = 256 * 1024;
 pub(super) const PREVIEW_RESERVE: usize = 16 * 1024;
 pub(super) type Queue = VecDeque<u8>;
 
+struct Raw {
+    remaining: usize,
+    deferred: Queue,
+}
+
 fn send(out: &mut Queue, ch: u32, kind: u8, data: &[u8]) {
     out.extend(ch.to_le_bytes());
     out.push_back(kind);
     out.extend((data.len() as u32).to_le_bytes());
     out.extend(data);
+}
+
+fn local_writes<'a>(raw: &'a mut Option<Raw>, local: &'a mut Queue) -> &'a mut Queue {
+    match raw {
+        Some(raw) => &mut raw.deferred,
+        None => local,
+    }
 }
 
 struct View {
@@ -100,6 +112,7 @@ pub(super) struct Link {
     framed: [bool; 2],
     hello_id: Option<Value>,
     continuation: Option<(u32, usize)>,
+    raw: Option<Raw>,
     pending: bool,
 }
 
@@ -112,8 +125,9 @@ impl Link {
     }
 
     pub(super) fn flush_snapshots(&mut self) {
+        let out = local_writes(&mut self.raw, &mut self.local);
         for (&ch, view) in &mut self.views {
-            view.flush_snapshot(&mut self.local, ch);
+            view.flush_snapshot(out, ch);
         }
     }
 
@@ -191,18 +205,21 @@ impl Link {
     }
 
     fn frame(&mut self, incoming: bool, ch: u32, kind: u8, data: &[u8]) {
-        if incoming && kind != DATA && kind != CREDIT {
-            if let Some(view) = self.views.get_mut(&ch) {
-                view.flush_snapshot(&mut self.local, ch);
+        {
+            let out = local_writes(&mut self.raw, &mut self.local);
+            if incoming && kind != DATA && kind != CREDIT {
+                if let Some(view) = self.views.get_mut(&ch) {
+                    view.flush_snapshot(out, ch);
+                }
+            }
+            if kind == DATA {
+                if let Some(view) = self.views.get_mut(&ch) {
+                    view.refresh(out, ch);
+                }
             }
         }
         if kind == CLOSE {
             self.views.remove(&ch);
-        }
-        if kind == DATA {
-            if let Some(view) = self.views.get_mut(&ch) {
-                view.refresh(&mut self.local, ch);
-            }
         }
         let dest = if incoming {
             &mut self.local
@@ -269,12 +286,16 @@ impl Link {
                     }
                 } else {
                     send(&mut self.remote, ch, kind, data);
-                    if self.pending || self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT {
+                    if self.raw.is_some()
+                        || self.pending
+                        || self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT
+                    {
                         let restore = p.clear();
                         p.reset_input();
-                        view.flush_snapshot(&mut self.local, ch);
+                        let out = local_writes(&mut self.raw, &mut self.local);
+                        view.flush_snapshot(out, ch);
                         if !restore.is_empty() {
-                            view.display(&mut self.local, ch, &restore, 0);
+                            view.display(out, ch, &restore, 0);
                         }
                         return;
                     }
@@ -291,7 +312,7 @@ impl Link {
             if (cols, rows) == (view.cols, view.rows) {
                 return;
             }
-            view.clear(&mut self.local, ch);
+            view.clear(local_writes(&mut self.raw, &mut self.local), ch);
             view.cols = cols;
             view.rows = rows;
             view.resize();
@@ -307,23 +328,24 @@ impl Link {
         if let Some(deadline) = self.next_scan {
             next = next.min(deadline);
         }
+        let out = local_writes(&mut self.raw, &mut self.local);
         for (&ch, view) in &mut self.views {
             if let Some((deadline, ..)) = view.held {
                 if deadline <= now {
-                    view.flush_snapshot(&mut self.local, ch);
+                    view.flush_snapshot(out, ch);
                 } else {
                     next = next.min(deadline);
                 }
             }
             if scan {
-                view.refresh(&mut self.local, ch);
+                view.refresh(out, ch);
             }
             if let Some(deadline) = view.preview.as_ref().and_then(Preview::deadline) {
                 if deadline <= now {
-                    view.flush_snapshot(&mut self.local, ch);
+                    view.flush_snapshot(out, ch);
                     if let Some(p) = &mut view.preview {
                         let restore = p.expire(now);
-                        view.display(&mut self.local, ch, &restore, 0);
+                        view.display(out, ch, &restore, 0);
                     }
                 } else {
                     next = next.min(deadline)
@@ -439,6 +461,26 @@ impl Link {
         }
         while self.framed[side] {
             if incoming {
+                if let Some(raw) = &mut self.raw {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    if frames >= max_frames {
+                        self.pending = true;
+                        break;
+                    }
+                    let n = rest.len().min(raw.remaining);
+                    self.local.extend(&rest[..n]);
+                    rest = &rest[n..];
+                    raw.remaining -= n;
+                    if raw.remaining == 0 {
+                        // Keep local output after the raw frame so bytes never interleave.
+                        self.local.append(&mut raw.deferred);
+                        self.raw = None;
+                        frames += 1;
+                    }
+                    continue;
+                }
                 if let Some((ch, left)) = self.continuation {
                     if rest.is_empty() {
                         break;
@@ -491,6 +533,19 @@ impl Link {
                 } else {
                     frames += 1;
                 }
+                continue;
+            }
+            if incoming && kind == DATA && n > STREAM && ch != 0 && !self.views.contains_key(&ch) {
+                if frames >= max_frames {
+                    self.pending = true;
+                    break;
+                }
+                self.local.extend(&rest[..9]);
+                rest = &rest[9..];
+                self.raw = Some(Raw {
+                    remaining: n,
+                    deferred: Queue::new(),
+                });
                 continue;
             }
             if rest.len() < n + 9 {

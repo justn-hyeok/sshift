@@ -471,54 +471,43 @@ mod tests {
         let (peer, remote) = UnixStream::pair().unwrap();
         let mut incoming = peer.try_clone().unwrap();
         let mut outgoing = peer;
-        let mut flood = b"{\"result\":{\"framed\":true}}\n".to_vec();
-        flood.extend(packet(7, &vec![0x5a; LOCAL_LIMIT]));
-        let writer = std::thread::spawn(move || incoming.write_all(&flood));
-        local.set_nonblocking(true).unwrap();
-        remote.set_nonblocking(true).unwrap();
+        let hello = b"{\"result\":{\"framed\":true}}\n";
+        let mut flood = hello.to_vec();
+        flood.extend(packet(7, &vec![0x5a; LOCAL_LIMIT * 4]));
+        let expected = flood.clone();
+        incoming
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         viewer
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         outgoing
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let writer = std::thread::spawn(move || incoming.write_all(&flood));
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
         let worker = std::thread::spawn(move || {
             let fd = remote.as_raw_fd();
             relay(local.as_raw_fd(), local.as_raw_fd(), fd, fd, None)
         });
-        writer.join().unwrap().unwrap();
+        let mut header = vec![0; hello.len() + 9];
+        viewer.read_exact(&mut header).unwrap();
+        assert_eq!(header, expected[..header.len()]);
         let mut keys = b"{\"method\":\"hello\",\"id\":1,\"params\":{\"framed\":true}}\n".to_vec();
         keys.extend(packet(3, b"type-progress"));
         viewer.write_all(&keys).unwrap();
-        let mut got = vec![0; 4096];
-        let mut n = 0;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5)
-            && !got[..n]
-                .windows(b"type-progress".len())
-                .any(|w| w == b"type-progress")
-        {
-            match outgoing.read(&mut got[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(err)
-                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("{err}"),
-            }
-            if n + 64 >= got.len() {
-                got.resize(got.len() * 2, 0);
-            }
-        }
-        assert!(
-            got[..n]
-                .windows(b"type-progress".len())
-                .any(|w| w == b"type-progress"),
-            "input did not progress: {}",
-            n
-        );
+        let mut got = vec![0; keys.len()];
+        outgoing.read_exact(&mut got).unwrap();
+        assert_eq!(got, keys);
+        let mut received = header;
+        received.resize(expected.len(), 0);
+        viewer.read_exact(&mut received[hello.len() + 9..]).unwrap();
+        assert_eq!(received, expected);
+        writer.join().unwrap().unwrap();
         drop(viewer);
         let _ = worker.join();
     }

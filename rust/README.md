@@ -207,8 +207,13 @@ For tracked Herdr preview channels, the development build streams DATA
 frames larger than 64 KiB as bytes arrive. Between reads, the relay can
 forward keys to SSH. It clears any overlay and suspends prediction during
 the frame. The terminal parser keeps tracking escape sequences and text.
-A recognized, safe prompt is required before previews resume. Control
-messages and unrecognized applications keep their original framing.
+A recognized, safe prompt is required before previews resume.
+
+On untracked nonzero channels, the relay forwards the original DATA header
+as soon as it validates the length of a frame larger than 64 KiB. It passes
+the body through unchanged. Keys can still reach SSH while the body is in
+flight. The relay skips new previews and queues any screen restoration
+until that frame ends. Control messages still wait for the full frame.
 
 Wheel previews reuse previously displayed rows above the composer separator.
 Each preview keeps up to 4,096 rows or 2 MiB of formatted row data per
