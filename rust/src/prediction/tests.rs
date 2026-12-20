@@ -606,6 +606,23 @@ fn styled_transcript_frame(a: &str, b: &str, style: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+const WHEEL_UP: &[u8] = b"\x1b[<64;1;1M";
+const WHEEL_DOWN: &[u8] = b"\x1b[<65;1;1M";
+
+fn prime_styled(style_a: &str, style_b: &str) -> Preview {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    p.screen(&styled_transcript_frame("AAAA", "BBBB", style_a));
+    p.screen(&styled_transcript_frame("BBBB", "CCCC", style_b));
+    p
+}
+
+fn primed_cached_and_uncached() -> (Preview, Preview) {
+    let cached = prime_styled("\x1b[31m", "\x1b[1;32m");
+    let mut uncached = prime_styled("\x1b[31m", "\x1b[1;32m");
+    uncached.drop_wheel_preview();
+    (cached, uncached)
+}
+
 fn screen_rows(screen: &vt100::Screen, cols: u16) -> Vec<Vec<u8>> {
     screen.rows_formatted(0, cols).collect()
 }
@@ -940,4 +957,150 @@ fn fragmented_cjk_preview_echo_and_language() {
     assert!(p.key("\u{3099}".as_bytes()).is_empty());
     p.screen(&prompt("codex", ""));
     assert!(p.key("か\u{3099}".as_bytes()).is_empty());
+}
+
+#[test]
+fn wheel_preview_matches_uncached_styled_reverse_and_repeat() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let (mut cached, mut uncached) = primed_cached_and_uncached();
+    assert!(cached.wheel_preview.retained() > 0);
+    assert!(cached.wheel_preview.retained() <= WHEEL_PREVIEW_LIMIT);
+    assert_eq!(uncached.wheel_preview.retained(), 0);
+
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    display.process(&styled_transcript_frame("BBBB", "CCCC", "\x1b[1;32m"));
+    let origin = screen_rows(display.screen(), 80);
+    let cursor = display.screen().cursor_position();
+    let attrs = display.screen().attributes_formatted();
+
+    let first = cached.key(WHEEL_UP);
+    assert_eq!(first, uncached.key(WHEEL_UP));
+    assert!(!first.is_empty());
+    display.process(&first);
+    assert!(display.screen().contents().contains("AAAA"));
+    let back = cached.key(WHEEL_DOWN);
+    assert_eq!(back, uncached.key(WHEEL_DOWN));
+    assert!(!back.is_empty());
+    display.process(&back);
+    let repeat = cached.key(WHEEL_UP);
+    assert_eq!(repeat, uncached.key(WHEEL_UP));
+    assert_eq!(repeat, first);
+    display.process(&repeat);
+    let restored = cached.expire(later);
+    assert_eq!(restored, uncached.expire(later));
+    display.process(&restored);
+    assert_eq!(screen_rows(display.screen(), 80), origin);
+    assert_eq!(display.screen().cursor_position(), cursor);
+    assert_eq!(display.screen().attributes_formatted(), attrs);
+}
+
+#[test]
+fn wheel_preview_matches_uncached_future_scroll() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut cached = prime_styled("\x1b[31m", "\x1b[1;32m");
+    cached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    let mut uncached = prime_styled("\x1b[31m", "\x1b[1;32m");
+    uncached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    assert!(cached.wheel_preview.retained() > 0);
+    uncached.drop_wheel_preview();
+    let down = cached.key(WHEEL_DOWN);
+    assert_eq!(down, uncached.key(WHEEL_DOWN));
+    assert!(!down.is_empty());
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    let origin = screen_rows(display.screen(), 80);
+    display.process(&down);
+    assert!(display.screen().contents().contains("CCCC"));
+    display.process(&cached.expire(later));
+    assert_eq!(screen_rows(display.screen(), 80), origin);
+}
+
+#[test]
+fn wheel_preview_clears_on_reset_and_block() {
+    let mut p = prime_styled("\x1b[31m", "\x1b[1;32m");
+    p.reset_input();
+    assert_eq!(p.wheel_preview.retained(), 0);
+    assert!(p.key(WHEEL_UP).is_empty());
+    let mut p = prime_styled("\x1b[31m", "\x1b[1;32m");
+    p.screen(b"\x1b[1;1HPIN:\x1b[4;3H");
+    assert_eq!(p.wheel_preview.retained(), 0);
+    assert!(p.key(WHEEL_UP).is_empty());
+}
+
+#[test]
+fn wheel_preview_style_change_invalidates_and_restores() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut p = prime_styled("\x1b[31m", "\x1b[1;32m");
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    display.process(&styled_transcript_frame("BBBB", "CCCC", "\x1b[1;32m"));
+    let old = screen_rows(display.screen(), 80);
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[34m")));
+    assert_eq!(p.wheel_preview.retained(), 0);
+    let before = screen_rows(display.screen(), 80);
+    assert_ne!(before, old);
+    display.process(&p.key(WHEEL_UP));
+    display.process(&p.expire(later));
+    assert_eq!(screen_rows(display.screen(), 80), before);
+    assert_ne!(screen_rows(display.screen(), 80), old);
+}
+
+#[test]
+fn wheel_preview_skips_no_motion_and_typing() {
+    let mut p = prime_styled("\x1b[31m", "\x1b[1;32m");
+    p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[1;32m"));
+    assert_eq!(p.wheel_preview.retained(), 0);
+
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    p.screen(&prompt("codex", ""));
+    p.screen(&prompt("codex", "a"));
+    assert_eq!(p.wheel_preview.retained(), 0);
+    assert!(!p.key(b"x").is_empty());
+    assert_eq!(p.wheel_preview.retained(), 0);
+}
+
+#[test]
+fn wheel_preview_empty_first_diff_falls_back_for_restore() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let setup = |p: &mut Preview| {
+        p.screen(&transcript_frame("AAAA", "AAAA"));
+        let row = p.transcript[0].clone();
+        p.push_history(row);
+        p.push_future_front(b"FUTURE-ROW".to_vec());
+    };
+    let mut cached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    setup(&mut cached);
+    cached.prepare_wheel_preview();
+    let mut uncached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    setup(&mut uncached);
+    assert!(cached.wheel_preview.up.as_ref().is_some_and(Vec::is_empty));
+    assert!(cached
+        .wheel_preview
+        .down
+        .as_ref()
+        .is_some_and(|b| !b.is_empty()));
+
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&transcript_frame("AAAA", "AAAA"));
+    let origin = screen_rows(display.screen(), 80);
+    let cursor = display.screen().cursor_position();
+
+    let first = cached.key(WHEEL_UP);
+    assert_eq!(first, uncached.key(WHEEL_UP));
+    assert!(cached.restore.is_empty());
+    assert!(uncached.restore.is_empty());
+    let back = cached.key(WHEEL_DOWN);
+    assert_eq!(back, uncached.key(WHEEL_DOWN));
+    let down = cached.key(WHEEL_DOWN);
+    assert_eq!(down, uncached.key(WHEEL_DOWN));
+    assert!(!down.is_empty());
+    assert_eq!(cached.restore, uncached.restore);
+    assert!(!cached.restore.is_empty());
+    display.process(&down);
+    let restored = cached.expire(later);
+    assert_eq!(restored, uncached.expire(later));
+    display.process(&restored);
+    assert_eq!(screen_rows(display.screen(), 80), origin);
+    assert_eq!(display.screen().cursor_position(), cursor);
 }

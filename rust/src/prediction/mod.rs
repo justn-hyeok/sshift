@@ -21,6 +21,42 @@ const CACHE_BYTES: usize = 2 * 1024 * 1024;
 const SMALL_SCROLL: usize = 7;
 const MIN_LARGE_OVERLAP: usize = 2;
 const GESTURE: Duration = Duration::from_millis(600);
+const WHEEL_PREVIEW_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct WheelPreview {
+    up: Option<Vec<u8>>,
+    down: Option<Vec<u8>>,
+    up_back: Option<Vec<u8>>,
+    down_back: Option<Vec<u8>>,
+    restore: Option<Vec<u8>>,
+}
+
+impl WheelPreview {
+    fn get(&self, from: i32, to: i32) -> Option<&Vec<u8>> {
+        match (from, to) {
+            (0, 1) => self.up.as_ref(),
+            (0, -1) => self.down.as_ref(),
+            (1, 0) => self.up_back.as_ref(),
+            (-1, 0) => self.down_back.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn retained(&self) -> usize {
+        [
+            &self.up,
+            &self.down,
+            &self.up_back,
+            &self.down_back,
+            &self.restore,
+        ]
+        .iter()
+        .map(|buf| buf.as_ref().map(Vec::capacity).unwrap_or(0))
+        .sum()
+    }
+}
 
 // vt100 keeps incomplete sequences internally. Never interleave an overlay with one.
 #[derive(Default)]
@@ -141,6 +177,7 @@ pub(crate) struct Preview {
     submit_hint: bool,
     painted_scroll: Option<i32>,
     gesture_until: Option<Instant>,
+    wheel_preview: WheelPreview,
 }
 
 impl Preview {
@@ -171,6 +208,7 @@ impl Preview {
             submit_hint: false,
             painted_scroll: None,
             gesture_until: None,
+            wheel_preview: WheelPreview::default(),
         }
     }
 
@@ -231,6 +269,7 @@ impl Preview {
         } else {
             self.drop_gesture();
         }
+        self.drop_wheel_preview();
         std::mem::take(&mut self.restore)
     }
 
@@ -338,6 +377,7 @@ impl Preview {
 
     pub fn observe(&mut self, data: &[u8]) {
         self.transcript_fresh = false;
+        self.drop_wheel_preview();
         self.frame.feed(&mut self.parser, data, self.agent.marker());
     }
 
@@ -417,6 +457,9 @@ impl Preview {
         self.pending
             .reconcile(self.draft.as_ref(), &current, repainted, Instant::now());
         self.draft = Some(current);
+        if movement.is_some_and(|m| m != 0) {
+            self.prepare_wheel_preview();
+        }
         if self.pending.deadline().is_some() {
             out.extend(self.draw(None));
         }
@@ -456,12 +499,17 @@ impl Preview {
         self.trim_future();
     }
 
+    fn drop_wheel_preview(&mut self) {
+        self.wheel_preview = WheelPreview::default();
+    }
+
     fn clear_caches(&mut self) {
         self.history.clear();
         self.history_bytes = 0;
         self.future.clear();
         self.future_bytes = 0;
         self.transcript_fresh = false;
+        self.drop_wheel_preview();
     }
 
     fn set_transcript(&mut self, transcript: Vec<Vec<u8>>, lines: Vec<String>) {
@@ -762,5 +810,24 @@ mod extra_tests {
         assert_eq!(p.history_bytes, 3);
         assert_eq!(p.future.len(), 0);
         assert_eq!(p.future_bytes, 0);
+    }
+
+    #[test]
+    fn wheel_preview_skips_oversized_buffers() {
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        p.prompt = Prompt::Ready;
+        p.transcript_fresh = true;
+        p.region = Some((24, 80, 3));
+        p.draft = Some(crate::agents::Draft {
+            first: 3,
+            prior: String::new(),
+            row: 3,
+            text: String::new(),
+            hint: String::new(),
+        });
+        p.transcript = vec![vec![b'x'; 40_000], vec![b'y'; 40_000]];
+        p.push_history(vec![b'z'; 40_000]);
+        p.prepare_wheel_preview();
+        assert_eq!(p.wheel_preview.retained(), 0);
     }
 }

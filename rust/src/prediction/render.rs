@@ -208,6 +208,145 @@ impl Preview {
         paint.extend_from_slice(bytes);
     }
 
+    fn diff_scrolled_rows(
+        &self,
+        paint: &mut Vec<u8>,
+        from: i32,
+        to: i32,
+        height: usize,
+    ) -> Option<(u16, u16)> {
+        if from == to {
+            return None;
+        }
+        let (rows, _) = self.parser.screen().size();
+        let mut top = rows;
+        let mut bottom = 0;
+        let mut any = false;
+        for i in 0..height {
+            let new = self.scrolled_row(to, i);
+            if new == self.scrolled_row(from, i) {
+                continue;
+            }
+            let Some(row) = new else {
+                continue;
+            };
+            Self::paint_row(paint, i as u16, row);
+            top = top.min(i as u16);
+            bottom = bottom.max(i as u16);
+            any = true;
+        }
+        any.then_some((top, bottom))
+    }
+
+    fn keep_preview_buf(used: &mut usize, buf: Vec<u8>) -> Option<Vec<u8>> {
+        let cap = buf.capacity();
+        if cap > super::WHEEL_PREVIEW_LIMIT.saturating_sub(*used) {
+            None
+        } else {
+            *used = used.saturating_add(cap);
+            Some(buf)
+        }
+    }
+
+    fn store_preview_transition(
+        &self,
+        used: &mut usize,
+        from: i32,
+        to: i32,
+        height: usize,
+    ) -> Option<Vec<u8>> {
+        let estimate = paint_capacity(&self.transcript);
+        if estimate > super::WHEEL_PREVIEW_LIMIT.saturating_sub(*used) {
+            return None;
+        }
+        let mut paint = Vec::with_capacity(estimate);
+        self.diff_scrolled_rows(&mut paint, from, to, height);
+        if paint.is_empty() {
+            return Self::keep_preview_buf(used, Vec::new());
+        }
+        self.finish_restore(&mut paint);
+        Self::keep_preview_buf(used, paint)
+    }
+
+    // Prepared variants are valid only until the next observe.
+    pub(super) fn prepare_wheel_preview(&mut self) {
+        self.drop_wheel_preview();
+        if !self.recognized()
+            || !self.transcript_fresh
+            || self.incomplete()
+            || !self.pending.keys.is_empty()
+            || self.pending.submitting
+        {
+            return;
+        }
+        let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
+        let end = first.saturating_sub(1);
+        let height = usize::from(end);
+        let (_, cols) = self.parser.screen().size();
+        if end < 2
+            || !self.region.is_some_and(|(_, c, f)| c == cols && f == first)
+            || self.transcript.len() != height
+        {
+            return;
+        }
+        let has_up = !self.history.is_empty();
+        let has_down = !self.future.is_empty();
+        if !has_up && !has_down {
+            return;
+        }
+        let mut used = 0;
+        let restore_estimate = paint_capacity(&self.transcript);
+        if restore_estimate <= super::WHEEL_PREVIEW_LIMIT / 2 {
+            if let Some(restore) = self.cached_restore_rows(0, end.saturating_sub(1)) {
+                self.wheel_preview.restore = Self::keep_preview_buf(&mut used, restore);
+            }
+        }
+        if has_up {
+            self.wheel_preview.up = self.store_preview_transition(&mut used, 0, 1, height);
+            self.wheel_preview.up_back = self.store_preview_transition(&mut used, 1, 0, height);
+        }
+        if has_down {
+            self.wheel_preview.down = self.store_preview_transition(&mut used, 0, -1, height);
+            self.wheel_preview.down_back = self.store_preview_transition(&mut used, -1, 0, height);
+        }
+    }
+
+    fn try_wheel_preview(&mut self) -> Option<Vec<u8>> {
+        if self.click.is_some()
+            || self.nudge.is_some()
+            || self.submit_hint
+            || !self.pending.keys.is_empty()
+            || self.pending.submitting
+            || !self.transcript_fresh
+            || !self.recognized()
+        {
+            return None;
+        }
+        let first = self.draft.as_ref()?.first;
+        let end = first.saturating_sub(1);
+        let (_, cols) = self.parser.screen().size();
+        if end < 2
+            || !self.region.is_some_and(|(_, c, f)| c == cols && f == first)
+            || self.transcript.len() != usize::from(end)
+        {
+            return None;
+        }
+        let from = self.painted_scroll.unwrap_or(0);
+        let to = self.scroll;
+        let paint = self.wheel_preview.get(from, to)?;
+        let first_view = self.painted_scroll.is_none();
+        if first_view && !paint.is_empty() {
+            let restore = self.wheel_preview.restore.as_ref()?;
+            let mut undo = restore.clone();
+            undo.extend(std::mem::take(&mut self.restore));
+            self.restore = undo;
+        } else if !paint.is_empty() && self.restore.is_empty() {
+            return None;
+        }
+        self.painted_scroll = Some(to);
+        Some(paint.clone())
+    }
+
     fn paint_separator_mark(
         paint: &mut Vec<u8>,
         cols: u16,
@@ -267,6 +406,9 @@ impl Preview {
         {
             return Vec::new();
         }
+        if let Some(hit) = self.try_wheel_preview() {
+            return hit;
+        }
         let (rows, cols) = self.parser.screen().size();
         let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
         let mut paint = Vec::new();
@@ -284,17 +426,11 @@ impl Preview {
                 let prev = self.painted_scroll.unwrap_or(0);
                 if self.scroll != prev {
                     paint.reserve(paint_capacity(&self.transcript));
-                    for i in 0..height {
-                        let new = self.scrolled_row(self.scroll, i);
-                        if new == self.scrolled_row(prev, i) {
-                            continue;
-                        }
-                        let Some(row) = new else {
-                            continue;
-                        };
-                        Self::paint_row(&mut paint, i as u16, row);
-                        top = top.min(i as u16);
-                        bottom = bottom.max(i as u16);
+                    if let Some((t, b)) =
+                        self.diff_scrolled_rows(&mut paint, prev, self.scroll, height)
+                    {
+                        top = top.min(t);
+                        bottom = bottom.max(b);
                     }
                 }
                 self.painted_scroll = Some(self.scroll);

@@ -224,6 +224,12 @@ gesture. Unseen rows require a remote response. A layout change, ambiguous
 scroll or detected sensitive text invalidates the cache. The speed log
 contains no cached rows.
 
+After a confirmed scroll, sshift prepares one-row moves from the current
+screen in either available direction and the corresponding return moves.
+It uses only rows already seen on that channel. Prepared output and restore
+bytes share a 64 KiB budget per preview. New remote output invalidates them.
+Longer moves and cache misses use the regular row renderer.
+
 While a wheel preview is visible, the Herdr relay parses incoming output
 immediately. If a synchronized repaint, control sequence or UTF-8 character
 spans messages, the relay groups the restore and repaint for the viewer.
