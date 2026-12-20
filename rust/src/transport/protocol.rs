@@ -14,6 +14,7 @@ const CLOSE: u8 = 2;
 const RESIZE: u8 = 3;
 const LIMIT: usize = 16 << 20;
 const STREAM: usize = 64 << 10;
+pub(super) const INCOMING_BATCH: usize = 32;
 pub(super) const LOCAL_LIMIT: usize = 256 * 1024;
 pub(super) const REMOTE_LIMIT: usize = 256 * 1024;
 pub(super) const PREVIEW_RESERVE: usize = 16 * 1024;
@@ -99,6 +100,7 @@ pub(super) struct Link {
     framed: [bool; 2],
     hello_id: Option<Value>,
     continuation: Option<(u32, usize)>,
+    pending: bool,
 }
 
 impl Link {
@@ -267,7 +269,7 @@ impl Link {
                     }
                 } else {
                     send(&mut self.remote, ch, kind, data);
-                    if self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT {
+                    if self.pending || self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT {
                         let restore = p.clear();
                         p.reset_input();
                         view.flush_snapshot(&mut self.local, ch);
@@ -365,9 +367,38 @@ impl Link {
         send(&mut self.local, ch, DATA, data);
     }
 
+    pub(super) fn pending(&self) -> bool {
+        self.pending
+    }
+
     pub(super) fn parse(&mut self, incoming: bool, buf: &mut Vec<u8>) -> io::Result<()> {
-        let mut rest = &buf[..];
+        let mut off = 0;
+        self.parse_from(incoming, buf, &mut off, usize::MAX)?;
+        if off == buf.len() {
+            buf.clear();
+        } else if off > 0 {
+            buf.drain(..off);
+        }
+        Ok(())
+    }
+
+    pub(super) fn parse_incoming(&mut self, buf: &[u8], off: &mut usize) -> io::Result<()> {
+        self.parse_from(true, buf, off, INCOMING_BATCH)
+    }
+
+    fn parse_from(
+        &mut self,
+        incoming: bool,
+        buf: &[u8],
+        off: &mut usize,
+        max_frames: usize,
+    ) -> io::Result<()> {
+        if incoming {
+            self.pending = false;
+        }
+        let mut rest = &buf[*off..];
         let side = usize::from(incoming);
+        let mut frames = 0;
         while !self.framed[side] {
             let Some(end) = rest.iter().position(|&b| b == b'\n') else {
                 if rest.len() > 65536 {
@@ -412,11 +443,18 @@ impl Link {
                     if rest.is_empty() {
                         break;
                     }
+                    if frames >= max_frames {
+                        self.pending = true;
+                        break;
+                    }
                     let n = rest.len().min(left);
                     let last = n == left;
                     self.feed(ch, &rest[..n], last);
                     rest = &rest[n..];
                     self.continuation = (!last).then_some((ch, left - n));
+                    if last {
+                        frames += 1;
+                    }
                     continue;
                 }
             }
@@ -437,6 +475,10 @@ impl Link {
                 && n > STREAM
                 && self.views.get(&ch).is_some_and(|v| v.preview.is_some())
             {
+                if frames >= max_frames {
+                    self.pending = true;
+                    break;
+                }
                 rest = &rest[9..];
                 self.flood(ch);
                 let take = rest.len().min(n);
@@ -446,16 +488,23 @@ impl Link {
                 }
                 if take < n {
                     self.continuation = Some((ch, n - take));
+                } else {
+                    frames += 1;
                 }
                 continue;
             }
             if rest.len() < n + 9 {
                 break;
             }
+            if incoming && frames >= max_frames {
+                self.pending = true;
+                break;
+            }
             self.frame(incoming, ch, kind, &rest[9..9 + n]);
             rest = &rest[9 + n..];
+            frames += 1;
         }
-        buf.drain(..buf.len() - rest.len());
+        *off = buf.len() - rest.len();
         Ok(())
     }
 }

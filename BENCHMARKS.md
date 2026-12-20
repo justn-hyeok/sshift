@@ -35,9 +35,14 @@ synthetic peer’s acknowledgement. The peer runs on the same machine.
 The measurement includes pipe and scheduling overhead. It excludes
 network latency, IME composition and display rendering.
 
-한 번에 100MiB를 출력한다. 16MiB 프레임 1개와 64KiB 프레임 144개를
+`flood/ko`는 100MiB를 출력한다. 16MiB 프레임 1개와 64KiB 프레임 144개를
 한 묶음으로 네 번 보낸다. 큰 프레임 직후와 작은 프레임 9개마다 한글을
 한 번씩 보내 총 68번 측정한다. 수신한 출력은 바이트 단위로 대조한다.
+
+`flood/tiny`는 12바이트짜리 출력 프레임 2,048개를 한 번에 보낸 뒤
+한글 입력이 테스트 앱에 도착하는 시간을 32회 측정한다. 한 묶음은
+헤더를 포함해 42KiB다. 두 시험의 지연 분포는 따로 집계한다.
+
 Linux에서는 사용 가능한 CPU 하나에 벤치와 릴레이를 함께 배정한다.
 실제 SSH 서버나 사용자 세션은 필요 없다.
 
@@ -64,6 +69,17 @@ python3 rust/bench_flood.py rust/target/release/sshift --output flood.json
 
 16MiB 프레임을 의도적으로 포함한 시험이다. 일반 SSH 연결에서 이런
 프레임이 발생하는 빈도나 네트워크의 왕복 지연은 측정하지 않는다.
+
+같은 기기에서 `flood/tiny`를 두 빌드로 번갈아 3회씩 실행했다.
+각 칸은 실행당 32회 입력으로 계산한 통계의 범위다. 릴레이가 작은 프레임
+32개마다 입력을 확인하도록 바꿨다. 여섯 번 모두 출력이 원본과 일치했다.
+
+| 작은 프레임이 몰릴 때 한글 입력 전달 (ms) | 기존판 `0127594` | 32개마다 입력 확인 |
+|---|---:|---:|
+| p50 | 5.069–5.425 | 0.212–0.217 |
+| p95 | 5.886–6.241 | 0.232–0.252 |
+| p99 | 6.005–7.599 | 0.244–0.280 |
+| 최대 | 6.036–8.192 | 0.247–0.285 |
 
 ## Multilingual input
 

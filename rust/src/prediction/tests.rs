@@ -599,6 +599,82 @@ fn wheel_repeats_emit_changed_rows_and_restore_exactly() {
     assert_eq!(display.screen().cursor_position(), cursor);
 }
 
+fn styled_transcript_frame(a: &str, b: &str, style: &str) -> Vec<u8> {
+    format!(
+        "\x1b[?2026h\x1b[2J\x1b[1;1H{style}{a}\x1b[m\x1b[2;1H{style}{b}\x1b[m\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+    )
+    .into_bytes()
+}
+
+fn screen_rows(screen: &vt100::Screen, cols: u16) -> Vec<Vec<u8>> {
+    screen.rows_formatted(0, cols).collect()
+}
+
+#[test]
+fn first_wheel_restores_fresh_styled_transcript_exactly() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m")));
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[1;32m")));
+    assert!(p.transcript_fresh);
+    let before = screen_rows(display.screen(), 80);
+    let cursor = display.screen().cursor_position();
+    let attrs = display.screen().attributes_formatted();
+    let wheel = p.key(b"\x1b[<64;1;1M");
+    assert!(!wheel.is_empty());
+    display.process(&wheel);
+    assert!(display.screen().contents().contains("AAAA"));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(screen_rows(display.screen(), 80), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+    assert_eq!(display.screen().attributes_formatted(), attrs);
+}
+
+#[test]
+fn style_change_invalidates_cached_wheel_restore() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m")));
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[32m")));
+    assert!(p.transcript_fresh);
+    let old = screen_rows(display.screen(), 80);
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[34m")));
+    assert!(!p.transcript_fresh);
+    let before = screen_rows(display.screen(), 80);
+    assert_ne!(before, old);
+    let cursor = display.screen().cursor_position();
+    let wheel = p.key(b"\x1b[<64;1;1M");
+    display.process(&wheel);
+    assert!(display.screen().contents().contains("AAAA"));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(screen_rows(display.screen(), 80), before);
+    assert_ne!(screen_rows(display.screen(), 80), old);
+    assert_eq!(display.screen().cursor_position(), cursor);
+}
+
+#[test]
+fn resize_invalidates_cached_wheel_restore() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m")));
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[31m")));
+    assert!(p.transcript_fresh);
+    p.resize(10, 40);
+    assert!(!p.transcript_fresh);
+    let mut display = Parser::new(10, 40, 0);
+    display.process(&p.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[35m")));
+    display.process(&p.screen(&styled_transcript_frame("BBBB", "CCCC", "\x1b[35m")));
+    assert!(p.transcript_fresh);
+    let before = screen_rows(display.screen(), 40);
+    let cursor = display.screen().cursor_position();
+    let wheel = p.key(b"\x1b[<64;1;1M");
+    display.process(&wheel);
+    assert!(display.screen().contents().contains("AAAA"));
+    display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(screen_rows(display.screen(), 40), before);
+    assert_eq!(display.screen().cursor_position(), cursor);
+}
+
 #[test]
 fn sensitive_text_cr_does_not_paint_enter_hint() {
     let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);

@@ -132,6 +132,7 @@ pub(crate) struct Preview {
     future: VecDeque<Vec<u8>>,
     future_bytes: usize,
     transcript: Vec<Vec<u8>>,
+    transcript_fresh: bool,
     lines: Vec<String>,
     region: Option<(u16, u16, u16)>,
     scroll: i32,
@@ -161,6 +162,7 @@ impl Preview {
             future: VecDeque::new(),
             future_bytes: 0,
             transcript: Vec::new(),
+            transcript_fresh: false,
             lines: Vec::new(),
             region: None,
             scroll: 0,
@@ -335,6 +337,7 @@ impl Preview {
     }
 
     pub fn observe(&mut self, data: &[u8]) {
+        self.transcript_fresh = false;
         self.frame.feed(&mut self.parser, data, self.agent.marker());
     }
 
@@ -458,6 +461,13 @@ impl Preview {
         self.history_bytes = 0;
         self.future.clear();
         self.future_bytes = 0;
+        self.transcript_fresh = false;
+    }
+
+    fn set_transcript(&mut self, transcript: Vec<Vec<u8>>, lines: Vec<String>) {
+        self.transcript = transcript;
+        self.transcript_fresh = true;
+        self.lines = lines;
     }
 
     fn record(&mut self, first: u16) -> Option<i32> {
@@ -475,22 +485,21 @@ impl Preview {
         }
         let ident = (rows, cols, first);
         if self.region == Some(ident) && self.lines == lines {
+            self.transcript_fresh = false;
             return Some(0);
         }
         let current: Vec<Vec<u8>> = s.rows_formatted(0, cols).take(end.into()).collect();
         if self.region != Some(ident) {
             self.clear_caches();
             self.region = Some(ident);
-            self.transcript = current;
-            self.lines = lines;
+            self.set_transcript(current, lines);
             return None;
         }
         let forward = scroll_shift(&self.lines, &lines);
         let reverse = scroll_shift(&lines, &self.lines);
         if forward.is_some() && reverse.is_some() {
             self.clear_caches();
-            self.transcript = current;
-            self.lines = lines;
+            self.set_transcript(current, lines);
             return None;
         }
         if let Some(n) = forward {
@@ -507,12 +516,10 @@ impl Preview {
                 self.future.clear();
                 self.future_bytes = 0;
             }
-            let lost = self.transcript[..n].to_vec();
-            for row in lost {
+            for row in std::mem::take(&mut self.transcript).into_iter().take(n) {
                 self.push_history(row);
             }
-            self.transcript = current;
-            self.lines = lines;
+            self.set_transcript(current, lines);
             return Some(n as i32);
         }
         if let Some(n) = reverse {
@@ -529,13 +536,14 @@ impl Preview {
                 self.history.clear();
                 self.history_bytes = 0;
             }
-            let len = current.len();
-            let displaced = self.transcript[len - n..].to_vec();
-            for row in displaced.into_iter().rev() {
+            for row in std::mem::take(&mut self.transcript)
+                .into_iter()
+                .rev()
+                .take(n)
+            {
                 self.push_future_front(row);
             }
-            self.transcript = current;
-            self.lines = lines;
+            self.set_transcript(current, lines);
             return Some(-(n as i32));
         }
         let len = lines.len();
@@ -547,13 +555,11 @@ impl Preview {
         {
             self.future.clear();
             self.future_bytes = 0;
-            self.transcript = current;
-            self.lines = lines;
+            self.set_transcript(current, lines);
             return Some(0);
         }
         self.clear_caches();
-        self.transcript = current;
-        self.lines = lines;
+        self.set_transcript(current, lines);
         None
     }
 }

@@ -138,10 +138,11 @@ fn relay(
     let mut link = Link::new(base.clone());
     let mut speed = speed::Speed::new(base);
     let mut buf = [Vec::new(), Vec::new()];
+    let mut incoming_off = 0;
     let mut eof = false;
     let mut bytes = [0u8; 65536];
     loop {
-        if eof && link.local.is_empty() {
+        if eof && !link.pending() && link.local.is_empty() {
             link.flush_snapshots();
             if link.local.is_empty() {
                 return Ok(true);
@@ -152,15 +153,21 @@ fn relay(
         // Leave preview headroom so keys can still paint while output is backed up.
         let room_out = !eof && link.local.len() + PREVIEW_RESERVE < LOCAL_LIMIT;
         let room_in = !eof && link.remote.len() < REMOTE_LIMIT;
+        let parse_room = link.local.len() + PREVIEW_RESERVE < LOCAL_LIMIT;
+        let pending = link.pending();
         speed.suppressed(now, !eof && (!room_in || !room_out));
         speed.queues(now, link.local.len(), link.remote.len());
         let mut fds = [
             watch(local_in, libc::POLLIN, room_in),
-            watch(remote_out, libc::POLLIN, room_out),
+            watch(remote_out, libc::POLLIN, room_out && !pending),
             watch(local_out, libc::POLLOUT, !link.local.is_empty()),
             watch(remote_in, libc::POLLOUT, !eof && !link.remote.is_empty()),
         ];
-        let timeout = until.saturating_duration_since(now).as_millis() as i32 + 1;
+        let timeout = if pending && parse_room {
+            0
+        } else {
+            until.saturating_duration_since(now).as_millis() as i32 + 1
+        };
         let poll_start = Instant::now();
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
             let err = io::Error::last_os_error();
@@ -175,33 +182,49 @@ fn relay(
             flush(local_out, &mut link.local)?;
         }
         // Update the credential guard before processing simultaneously ready keys.
+        let parse_room = link.local.len() + PREVIEW_RESERVE < LOCAL_LIMIT;
         for i in [1, 0] {
-            if fds[i].revents == 0 {
+            let resume = i == 1 && link.pending() && parse_room;
+            if !resume && fds[i].revents == 0 {
                 continue;
             }
-            let n = unsafe { libc::read(fds[i].fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
-                    continue;
+            if !resume {
+                let n = unsafe { libc::read(fds[i].fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                        continue;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-            if n == 0 {
-                if i == 0 {
-                    shutdown(remote_out, Some((remote_in, &mut link.remote)), None)?;
-                    return Ok(false);
+                if n == 0 {
+                    if i == 0 {
+                        shutdown(remote_out, Some((remote_in, &mut link.remote)), None)?;
+                        return Ok(false);
+                    }
+                    eof = true;
+                    break;
                 }
-                eof = true;
-                break;
-            }
-            let read_now = Instant::now();
-            buf[i].extend_from_slice(&bytes[..n as usize]);
-            if i == 1 {
-                speed.remote_read(read_now, n as usize);
+                if i == 1 && incoming_off > 0 {
+                    if incoming_off >= buf[1].len() {
+                        buf[1].clear();
+                    } else {
+                        buf[1].drain(..incoming_off);
+                    }
+                    incoming_off = 0;
+                }
+                let read_now = Instant::now();
+                buf[i].extend_from_slice(&bytes[..n as usize]);
+                if i == 1 {
+                    speed.remote_read(read_now, n as usize);
+                }
             }
             let parse_start = Instant::now();
-            link.parse(i == 1, &mut buf[i])?;
+            if i == 1 {
+                link.parse_incoming(&buf[1], &mut incoming_off)?;
+            } else {
+                link.parse(false, &mut buf[0])?;
+            }
             let parse_end = Instant::now();
             speed.parse(parse_end, parse_end.saturating_duration_since(parse_start));
             speed.queues(parse_end, link.local.len(), link.remote.len());
@@ -396,6 +419,41 @@ mod tests {
         assert!(worker.join().unwrap());
         assert_eq!(received.len(), expected.len());
         assert!(received == expected);
+    }
+
+    #[test]
+    fn tiny_frames_drain_on_eof() {
+        let (mut viewer, local) = UnixStream::pair().unwrap();
+        let (mut peer, remote) = UnixStream::pair().unwrap();
+        let mut data = b"{\"result\":{\"framed\":true}}\n".to_vec();
+        for i in 0..256u32 {
+            data.extend(packet(7, &[i as u8, 0, 0]));
+        }
+        let expected = data.clone();
+        let writer = std::thread::spawn(move || {
+            peer.write_all(&data).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        local.set_nonblocking(true).unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            let fd = remote.as_raw_fd();
+            relay(local.as_raw_fd(), local.as_raw_fd(), fd, fd, None).unwrap()
+        });
+        let mut received = Vec::new();
+        let mut piece = [0; 1024];
+        loop {
+            let n = viewer.read(&mut piece).unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&piece[..n]);
+        }
+        writer.join().unwrap();
+        assert!(worker.join().unwrap());
+        assert_eq!(received, expected);
     }
 
     fn packet(ch: u32, data: &[u8]) -> Vec<u8> {

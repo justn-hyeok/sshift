@@ -858,3 +858,145 @@ fn streamed_preview_still_rejects_oversize() {
     buf.extend_from_slice(&[0; 32]);
     assert!(link.parse(true, &mut buf).is_err());
 }
+
+#[test]
+fn unbounded_parse_still_drains_all_complete_frames() {
+    let mut link = Link::default();
+    let mut buf = b"{\"id\":1,\"result\":{\"framed\":true}}\n".to_vec();
+    for i in 0..40u8 {
+        buf.extend(frame_bytes(7, DATA, &[i]));
+    }
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(!link.pending());
+}
+
+#[test]
+fn bounded_parse_leaves_a_partial_frame() {
+    let mut link = Link::default();
+    link.parse(
+        true,
+        &mut b"{\"id\":1,\"result\":{\"framed\":true}}\n".to_vec(),
+    )
+    .unwrap();
+    link.local.clear();
+    let wire = frame_bytes(7, DATA, b"abc");
+    let mut buf = wire[..wire.len() - 1].to_vec();
+    let mut off = 0;
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(!link.pending());
+    assert_eq!(off, 0);
+    assert_eq!(buf.len(), wire.len() - 1);
+    buf.push(*wire.last().unwrap());
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(!link.pending());
+    assert_eq!(off, wire.len());
+    let mut expected = Queue::new();
+    send(&mut expected, 7, DATA, b"abc");
+    assert_eq!(link.local, expected);
+}
+
+#[test]
+fn bounded_parse_drains_complete_frames_on_eof() {
+    let mut link = Link::default();
+    let mut buf = b"{\"id\":1,\"result\":{\"framed\":true}}\n".to_vec();
+    let hello = buf.len();
+    for i in 0..80u8 {
+        buf.extend(frame_bytes(7, DATA, &[i]));
+    }
+    let mut off = 0;
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(link.pending());
+    let frame_len = frame_bytes(7, DATA, &[0]).len();
+    assert_eq!(off, hello + INCOMING_BATCH * frame_len);
+    while link.pending() {
+        let before = off;
+        link.parse_incoming(&buf, &mut off).unwrap();
+        assert!(off > before, "eof drain must make progress");
+    }
+    assert_eq!(off, buf.len());
+    let mut expected = Queue::from(buf[..hello].to_vec());
+    for i in 0..80u8 {
+        send(&mut expected, 7, DATA, &[i]);
+    }
+    assert_eq!(link.local, expected);
+}
+
+#[test]
+fn pending_remote_frames_block_preview_including_sensitive() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let prompt = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"a");
+    assert_eq!(link.local.back(), Some(&b'a'));
+    link.local.clear();
+    link.remote.clear();
+    let mut buf = Vec::new();
+    for _ in 0..INCOMING_BATCH {
+        buf.extend(frame_bytes(7, DATA, b"abc"));
+    }
+    buf.extend(frame_bytes(2, DATA, b"\x1b[2;1HPassword:"));
+    let mut off = 0;
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(link.pending());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"s");
+    assert!(
+        !link.local.make_contiguous().windows(1).any(|w| w == b"s"),
+        "preview while remote frames pending"
+    );
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, b"s");
+    assert_eq!(link.remote, expected);
+    while link.pending() {
+        link.parse_incoming(&buf, &mut off).unwrap();
+    }
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 2, DATA, b"t");
+    assert!(link.local.is_empty(), "password still blocks preview");
+}
+
+#[test]
+fn preview_resumes_after_pending_and_safe_prompt() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let prompt = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.remote.clear();
+    let mut buf = Vec::new();
+    for _ in 0..INCOMING_BATCH + 8 {
+        buf.extend(frame_bytes(7, DATA, b"abc"));
+    }
+    let mut off = 0;
+    link.parse_incoming(&buf, &mut off).unwrap();
+    assert!(link.pending());
+    link.frame(false, 2, DATA, b"s");
+    assert!(
+        !link.local.make_contiguous().windows(1).any(|w| w == b"s"),
+        "preview while remote frames pending"
+    );
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, b"s");
+    assert_eq!(link.remote, expected);
+    while link.pending() {
+        link.parse_incoming(&buf, &mut off).unwrap();
+    }
+    assert!(!link.pending());
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 2, DATA, b"q");
+    assert!(
+        !link.local.make_contiguous().windows(1).any(|w| w == b"q"),
+        "preview after pending reset"
+    );
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"z");
+    assert_eq!(link.local.back(), Some(&b'z'));
+}

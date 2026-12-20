@@ -16,28 +16,53 @@ fn background(color: Color) -> String {
 }
 
 impl Preview {
+    fn finish_restore(&self, restore: &mut Vec<u8>) {
+        let s = self.parser.screen();
+        restore.extend(s.attributes_formatted());
+        let (y, x) = s.cursor_position();
+        restore.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
+    }
+
     fn restore_rows(&self, start: u16, end: u16) -> Vec<u8> {
         let s = self.parser.screen();
         let (_, cols) = s.size();
         let mut restore = Vec::new();
         for (r, bytes) in (start..=end).zip(s.rows_formatted(0, cols).skip(start.into())) {
-            restore.extend(format!("\x1b[{};1H\x1b[m\x1b[2K", r + 1).bytes());
-            restore.extend(bytes);
+            Self::paint_row(&mut restore, r, &bytes);
         }
-        restore.extend(s.attributes_formatted());
-        restore.extend(
-            format!(
-                "\x1b[{};{}H",
-                s.cursor_position().0 + 1,
-                s.cursor_position().1 + 1
-            )
-            .bytes(),
-        );
+        self.finish_restore(&mut restore);
         restore
+    }
+
+    fn cached_restore_rows(&self, start: u16, end: u16) -> Option<Vec<u8>> {
+        if !self.transcript_fresh || start != 0 {
+            return None;
+        }
+        let s = self.parser.screen();
+        let (rows, cols) = s.size();
+        let first = self.draft.as_ref()?.first;
+        if self.region != Some((rows, cols, first)) || self.transcript.len() != usize::from(end) + 1
+        {
+            return None;
+        }
+        let mut restore = Vec::new();
+        for (r, bytes) in self.transcript.iter().enumerate() {
+            Self::paint_row(&mut restore, r as u16, bytes);
+        }
+        self.finish_restore(&mut restore);
+        Some(restore)
     }
 
     fn prepend_restore(&mut self, start: u16, end: u16) {
         let mut undo = self.restore_rows(start, end);
+        undo.extend(std::mem::take(&mut self.restore));
+        self.restore = undo;
+    }
+
+    fn prepend_wheel_restore(&mut self, start: u16, end: u16) {
+        let mut undo = self
+            .cached_restore_rows(start, end)
+            .unwrap_or_else(|| self.restore_rows(start, end));
         undo.extend(std::mem::take(&mut self.restore));
         self.restore = undo;
     }
@@ -312,7 +337,7 @@ impl Preview {
             paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
         }
         if let Some((top, bottom)) = capture {
-            self.prepend_restore(top, bottom);
+            self.prepend_wheel_restore(top, bottom);
         } else if self.restore.is_empty() && submit_row.is_none() {
             self.prepend_restore(top, bottom);
         }

@@ -22,6 +22,9 @@ import bench_ssh as b
 HOST, BIG, SMALL, ROUNDS, SMALL_PER = "bench.invalid", 16 << 20, b.FRAME, 4, 144
 TOTAL = ROUNDS * (BIG + SMALL_PER * SMALL)
 KEYS = ROUNDS * (1 + SMALL_PER // 9)
+TINY_BURSTS, TINY_FRAMES, TINY_PAYLOAD = 32, 2048, 12
+TINY = TINY_BURSTS * TINY_FRAMES * TINY_PAYLOAD
+DRAINED = TOTAL + TINY
 CYCLE = bytes(i % 251 for i in range(251))
 WAIT, FLOOD = 60, 120
 HELPER = f"""
@@ -51,6 +54,13 @@ for _ in range({ROUNDS}):
     for j in range({SMALL_PER}):
         data({SMALL})
         if (j + 1) % 9 == 0: key()
+for _ in range({TINY_BURSTS}):
+    buf = bytearray()
+    for _ in range({TINY_FRAMES}):
+        buf += (2).to_bytes(4, "little") + bytes([0]) + ({TINY_PAYLOAD}).to_bytes(4, "little") + blob(off, {TINY_PAYLOAD})
+        off += {TINY_PAYLOAD}
+    send(bytes(buf))
+    key()
 """
 
 
@@ -97,7 +107,7 @@ def stats_ms(ns_list):
 def drain(io, err, done):
     try:
         off, dl = 0, time.monotonic() + FLOOD
-        while off < TOTAL:
+        while off < DRAINED:
             left = dl - time.monotonic()
             if left <= 0:
                 raise TimeoutError("flood")
@@ -123,8 +133,8 @@ def drain(io, err, done):
 
 
 def measure(proc, io):
-    delays, err = [], proc.stderr
-    for _ in range(KEYS):
+    flood, tiny, err = [], [], proc.stderr
+    for i in range(KEYS + TINY_BURSTS):
         if not select.select([err], [], [], WAIT)[0] or err.read(1) != b"+":
             raise TimeoutError("mark")
         time.sleep(0.0003)
@@ -132,17 +142,18 @@ def measure(proc, io):
         io.write(b.pack(b.CH, b.HAN))
         if not select.select([err], [], [], WAIT)[0] or err.read(1) != b"!":
             raise TimeoutError("ack")
-        delays.append(time.perf_counter_ns() - t0)
-    return delays
+        (flood if i < KEYS else tiny).append(time.perf_counter_ns() - t0)
+    return flood, tiny
 
 
 def append_summary(doc, label):
-    m = doc["metrics"]["flood/ko"]
-    text = (
-        f"## Flood CJK ({label})\n\n"
-        f"p50={m['p50']:.3f}ms p95={m['p95']:.3f}ms p99={m['p99']:.3f}ms "
-        f"max={m['max']:.3f}ms n={m['n']}\n"
-    )
+    lines = [f"## Flood CJK ({label})", ""]
+    for name, m in doc["metrics"].items():
+        lines.append(
+            f"{name}: p50={m['p50']:.3f}ms p95={m['p95']:.3f}ms "
+            f"p99={m['p99']:.3f}ms max={m['max']:.3f}ms n={m['n']}"
+        )
+    text = "\n".join(lines) + "\n"
     sys.stdout.write(text)
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
@@ -179,15 +190,22 @@ def run_flood(binary):
         err, done = [], []
         th = threading.Thread(target=drain, args=(io, err, done))
         th.start()
-        delays = measure(proc, io)
+        flood, tiny = measure(proc, io)
         th.join(timeout=WAIT)
         if proc.poll() is None:
             proc.wait(timeout=WAIT)
         if err:
             raise err[0]
-        if done != [TOTAL] or proc.returncode != 0:
+        if done != [DRAINED] or proc.returncode != 0:
             raise RuntimeError("flood")
-        return {"metrics": {"flood/ko": stats_ms(delays)}, "bytes": TOTAL}
+        return {
+            "metrics": {
+                "flood/ko": stats_ms(flood),
+                "flood/tiny": stats_ms(tiny),
+            },
+            "bytes": TOTAL,
+            "tiny_bytes": TINY,
+        }
     finally:
         kill(proc)
         tmp.cleanup()
