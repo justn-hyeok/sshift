@@ -95,6 +95,12 @@ jobs:
       - name: Run full comparison
         if: steps.plan.outputs.mode == 'full'
         run: TMPDIR="$HOME" python3 rust/bench_compare.py "$RUNNER_TEMP/candidate-target/release/sshift" --output compare.json
+      - name: Run candidate flood benchmark
+        if: steps.plan.outputs.mode == 'full'
+        run: python3 rust/bench_flood.py "$RUNNER_TEMP/candidate-target/release/sshift" --output flood.json
+      - name: Run baseline flood benchmark
+        if: steps.plan.outputs.mode == 'full' && steps.plan.outputs.base_ref != ''
+        run: python3 rust/bench_flood.py "$RUNNER_TEMP/baseline-target/release/sshift" --output flood-baseline.json
       - name: Fetch previous history
         if: steps.plan.outputs.mode == 'full'
         run: |
@@ -124,6 +130,8 @@ jobs:
             current.json
             baseline.json
             compare.json
+            flood.json
+            flood-baseline.json
           if-no-files-found: warn
   pages:
     needs: bench

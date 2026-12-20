@@ -23,6 +23,48 @@ Ubuntu 24.04 runs both Rust builds against the same synthetic Codex prompt in a 
 - **비교** — 영문 입력 후 테스트 앱이 40ms 뒤에 응답한다. Local PTY와 sshift는 로컬에서, SSH와 Mosh 상시 예측은 루프백에서 실행한다. Local PTY 값에도 앱의 대기가 포함된다. 아래 실측 SSH 수치와는 환경이 다르다.
 - **판정** — 영문 또는 한글 미리보기가 0건이거나 기준 건수의 절반 미만이면 실패한다. 공유 러너에서 지연이 25% 이상 늘면 경고로 표시한다.
 
+full의 `scroll/400`은 이전 화면을 네 번 보여준 뒤 휠 입력을 세 번 연속 보낸다.
+테스트 앱은 세 입력을 확인하고 400ms 뒤에 응답한다. 이때 처음 보던 줄이
+미리보기로 복원되는지 다섯 번 측정한다. 응답이 먼저 오면 응답 시간을 기록한다.
+
+### Input during heavy output
+
+The full workflow also runs [the Herdr flood test](rust/bench_flood.py).
+It times a committed Korean character from the local write through the
+synthetic peer’s acknowledgement. The peer runs on the same machine.
+The measurement includes pipe and scheduling overhead. It excludes
+network latency, IME composition and display rendering.
+
+한 번에 100MiB를 출력한다. 16MiB 프레임 1개와 64KiB 프레임 144개를
+한 묶음으로 네 번 보낸다. 큰 프레임 직후와 작은 프레임 9개마다 한글을
+한 번씩 보내 총 68번 측정한다. 수신한 출력은 바이트 단위로 대조한다.
+Linux에서는 사용 가능한 CPU 하나에 벤치와 릴레이를 함께 배정한다.
+실제 SSH 서버나 사용자 세션은 필요 없다.
+
+```sh
+python3 rust/bench_flood.py rust/target/release/sshift --output flood.json
+```
+
+실행 요약에서 p50·p95·p99·최댓값을 ms로 볼 수 있다.
+`benchmark-artifact`에 현재 버전의 `flood.json`과 비교 대상이 있으면
+`flood-baseline.json`도 저장한다.
+
+**2026-12-20 · macOS arm64 · Rust release 빌드**
+
+같은 기기에서 기존판과 수정판을 번갈아 3회씩 실행했다. 각 칸은 68회
+입력으로 계산한 통계의 실행별 최솟값과 최댓값이다. macOS에서는 CPU를
+고정하지 않았다. 출력 100MiB는 여섯 번 모두 일치했다.
+
+| 한글 입력 전달 (ms) | 기존판 `1b55cae` | 큰 프레임 분할 적용 |
+|---|---:|---:|
+| p50 | 0.060–0.065 | 0.060–0.065 |
+| p95 | 60.973–61.821 | 0.075–0.089 |
+| p99 | 100.543–103.400 | 0.123–0.342 |
+| 최대 | 110.560–113.478 | 0.149–0.866 |
+
+16MiB 프레임을 의도적으로 포함한 시험이다. 일반 SSH 연결에서 이런
+프레임이 발생하는 빈도나 네트워크의 왕복 지연은 측정하지 않는다.
+
 ## Multilingual input
 
 The Rust development build previewed all 60 measured samples before the remote response. Each sample was sent as one UTF-8 input event. The times below are medians for the whole sample. They exclude IME composition and physical display latency.

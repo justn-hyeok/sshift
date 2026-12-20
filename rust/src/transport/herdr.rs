@@ -49,6 +49,19 @@ fn watch(fd: RawFd, events: i16, active: bool) -> libc::pollfd {
     }
 }
 
+fn input_ready(revents: i16) -> bool {
+    revents & libc::POLLIN != 0
+}
+
+fn busy_duration(
+    iter_start: Instant,
+    poll_start: Instant,
+    poll_end: Instant,
+    done: Instant,
+) -> Duration {
+    poll_start.saturating_duration_since(iter_start) + done.saturating_duration_since(poll_end)
+}
+
 fn discard(fd: RawFd, buf: &mut [u8]) -> io::Result<bool> {
     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     if n > 0 {
@@ -148,6 +161,7 @@ fn relay(
             watch(remote_in, libc::POLLOUT, !eof && !link.remote.is_empty()),
         ];
         let timeout = until.saturating_duration_since(now).as_millis() as i32 + 1;
+        let poll_start = Instant::now();
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
@@ -155,6 +169,8 @@ fn relay(
             }
             return Err(err);
         }
+        let poll_end = Instant::now();
+        let ready_at = input_ready(fds[0].revents).then_some(poll_end);
         if !link.local.is_empty() {
             flush(local_out, &mut link.local)?;
         }
@@ -194,9 +210,14 @@ fn relay(
             }
         }
         if !eof && !link.remote.is_empty() {
+            let attempt = Instant::now();
+            if let Some(ready) = ready_at {
+                speed.dispatch(attempt, attempt.saturating_duration_since(ready));
+            }
             flush(remote_in, &mut link.remote)?;
         }
         let done = Instant::now();
+        speed.busy(done, busy_duration(now, poll_start, poll_end, done));
         speed.queues(done, link.local.len(), link.remote.len());
         speed.tick(done);
     }
@@ -517,5 +538,25 @@ mod tests {
             expected.as_slice(),
             "last key frame must drain once in order"
         );
+    }
+
+    #[test]
+    fn busy_duration_excludes_poll_wait() {
+        let base = Instant::now();
+        let poll_start = base + Duration::from_millis(3);
+        let poll_end = base + Duration::from_millis(1003);
+        let done = base + Duration::from_millis(1007);
+        assert_eq!(
+            busy_duration(base, poll_start, poll_end, done),
+            Duration::from_millis(7)
+        );
+    }
+
+    #[test]
+    fn detects_local_input_readable() {
+        assert!(input_ready(libc::POLLIN));
+        assert!(input_ready(libc::POLLIN | libc::POLLHUP));
+        assert!(!input_ready(libc::POLLOUT));
+        assert!(!input_ready(0));
     }
 }

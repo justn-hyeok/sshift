@@ -83,7 +83,9 @@ At 1 MiB it replaces `speed.log.1` with the current file and starts a new
 one. Stopping leaves both files in place. For a recent stall, check the
 current file first, then the previous file if the time range crosses a rotation.
 
-Each active window (about one second) has eight space-separated fields in order.
+Each row covers about one second of activity. Older builds write fields 1–8.
+Development builds append fields 9–12. Divide stored durations by 1,000,000
+to read them in ms.
 
 1. Unix time in seconds
 2. Longest gap between remote reads in ns
@@ -93,13 +95,25 @@ Each active window (about one second) has eight space-separated fields in order.
 6. Peak bytes queued toward SSH
 7. Longest time the local output queue stayed nonempty in ns
 8. Reads paused for queue capacity at least once (1 or 0)
+9. Longest relay iteration in ns, excluding the wait for I/O
+10. Longest time in ns from local input readiness to an SSH write attempt
+11. Longest time the queue toward SSH stayed nonempty in ns
+12. Stall indicator (1 or 0)
 
-Share only the rows around the stall and its local time with time zone.
+To investigate a stall, start with the rows from 30 seconds before it through
+10 seconds after it. Look for a 1 in field 12. The relay flags a processing
+or dispatch time above 16ms, a queue held for more than 50ms in either
+direction, or reads paused for queue space. These thresholds are diagnostic.
+Field 10 starts when the relay notices input and ends at a write attempt.
+It excludes time waiting to be noticed and does not confirm delivery.
+
+Share only those rows and the local time with time zone.
 Samples reveal activity timing and volume but contain no typed text, terminal
 output or tab identifiers. They cover the relay connection across tabs.
 An idle application can also cause long read gaps. These gaps do not measure
-network round-trip time. A persistent local queue suggests slow delivery to
-the viewer. The relay cannot measure when the viewer actually paints pixels.
+network round-trip time. A busy queue can stay nonempty while bytes keep flowing. Compare its peak
+size and the read pause flag with dispatch time before diagnosing a stall.
+The relay cannot measure when the viewer actually paints pixels.
 
 ## Update or restore the plugin
 
@@ -188,6 +202,13 @@ rows below the prompt. Incomplete escapes, synchronized updates and a hidden
 cursor keep prediction fail-closed and do not inject overlay bytes. A
 completed sparse echo can restore the overlay. Granted SGR left-click reports
 may flash a reversible local cue.
+
+For tracked Herdr preview channels, the development build streams DATA
+frames larger than 64 KiB as bytes arrive. Between reads, the relay can
+forward keys to SSH. It clears any overlay and suspends prediction during
+the frame. The terminal parser keeps tracking escape sequences and text.
+A recognized, safe prompt is required before previews resume. Control
+messages and unrecognized applications keep their original framing.
 
 Wheel previews reuse previously displayed rows above the composer separator.
 Each preview keeps up to 4,096 rows or 2 MiB of formatted row data per

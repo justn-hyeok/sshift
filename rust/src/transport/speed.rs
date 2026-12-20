@@ -11,6 +11,8 @@ const CACHE: Duration = Duration::from_secs(1);
 const MAX_LOG: u64 = 1 << 20;
 const QUEUE: usize = 16;
 const MODE: u32 = 0o600;
+const WORK_OVERLOAD: u64 = 16_000_000;
+const QUEUE_OVERLOAD: u64 = 50_000_000;
 
 #[derive(Clone)]
 struct Paths {
@@ -28,6 +30,9 @@ struct Win {
     remote_hi: u64,
     nonempty: u64,
     suppressed: u64,
+    max_busy: u64,
+    max_dispatch: u64,
+    remote_nonempty: u64,
 }
 
 pub struct Speed {
@@ -38,7 +43,8 @@ pub struct Speed {
     start: Option<Instant>,
     last_read: Option<Instant>,
     local_since: Option<Instant>,
-    tx: Option<SyncSender<[u64; 8]>>,
+    remote_since: Option<Instant>,
+    tx: Option<SyncSender<[u64; 12]>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -56,6 +62,7 @@ impl Speed {
             start: None,
             last_read: None,
             local_since: None,
+            remote_since: None,
             tx: None,
             writer: None,
         }
@@ -85,6 +92,7 @@ impl Speed {
         self.start = None;
         self.last_read = None;
         self.local_since = None;
+        self.remote_since = None;
     }
 
     fn mark(&mut self, now: Instant) {
@@ -100,16 +108,7 @@ impl Speed {
         }
         let w = std::mem::take(&mut self.win);
         self.start = None;
-        self.send([
-            epoch_now(),
-            w.max_gap,
-            w.bytes,
-            w.max_parse,
-            w.local_hi,
-            w.remote_hi,
-            w.nonempty,
-            w.suppressed,
-        ]);
+        self.emit(w);
     }
 
     fn flush(&mut self) {
@@ -117,6 +116,15 @@ impl Speed {
             return;
         }
         let w = std::mem::take(&mut self.win);
+        self.emit(w);
+    }
+
+    fn emit(&mut self, w: Win) {
+        let overload = (w.max_busy > WORK_OVERLOAD
+            || w.max_dispatch > WORK_OVERLOAD
+            || w.nonempty > QUEUE_OVERLOAD
+            || w.remote_nonempty > QUEUE_OVERLOAD
+            || w.suppressed != 0) as u64;
         self.send([
             epoch_now(),
             w.max_gap,
@@ -126,10 +134,14 @@ impl Speed {
             w.remote_hi,
             w.nonempty,
             w.suppressed,
+            w.max_busy,
+            w.max_dispatch,
+            w.remote_nonempty,
+            overload,
         ]);
     }
 
-    fn send(&mut self, row: [u64; 8]) {
+    fn send(&mut self, row: [u64; 12]) {
         if self.tx.is_none() {
             let Some(p) = self.paths.clone() else {
                 return;
@@ -181,6 +193,29 @@ impl Speed {
         self.roll(now);
     }
 
+    pub fn busy(&mut self, now: Instant, elapsed: Duration) {
+        if !self.live(now) {
+            return;
+        }
+        let elapsed = elapsed.as_nanos() as u64;
+        if elapsed > WORK_OVERLOAD {
+            self.mark(now);
+        }
+        if self.start.is_some() {
+            self.win.max_busy = self.win.max_busy.max(elapsed);
+        }
+        self.roll(now);
+    }
+
+    pub fn dispatch(&mut self, now: Instant, elapsed: Duration) {
+        if !self.live(now) {
+            return;
+        }
+        self.mark(now);
+        self.win.max_dispatch = self.win.max_dispatch.max(elapsed.as_nanos() as u64);
+        self.roll(now);
+    }
+
     pub fn queues(&mut self, now: Instant, local: usize, remote: usize) {
         if !self.live(now) {
             return;
@@ -202,7 +237,16 @@ impl Speed {
         }
         if remote > 0 {
             self.mark(now);
+            let since = *self.remote_since.get_or_insert(now);
+            let held = now.saturating_duration_since(since).as_nanos() as u64;
+            self.win.remote_nonempty = self.win.remote_nonempty.max(held);
             self.win.remote_hi = self.win.remote_hi.max(remote);
+        } else if let Some(since) = self.remote_since.take() {
+            let held = now.saturating_duration_since(since).as_nanos() as u64;
+            if held > 0 {
+                self.mark(now);
+            }
+            self.win.remote_nonempty = self.win.remote_nonempty.max(held);
         }
         self.roll(now);
     }
@@ -305,14 +349,14 @@ fn append(p: &Paths, data: &[u8]) -> io::Result<()> {
     file.flush()
 }
 
-fn drain(rx: Receiver<[u64; 8]>, p: Paths) {
+fn drain(rx: Receiver<[u64; 12]>, p: Paths) {
     while let Ok(r) = rx.recv() {
         if !allowed(&p) {
             continue;
         }
         let line = format!(
-            "{} {} {} {} {} {} {} {}\n",
-            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+            "{} {} {} {} {} {} {} {} {} {} {} {}\n",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]
         );
         let _ = append(&p, line.as_bytes());
     }
@@ -357,7 +401,7 @@ mod tests {
             .lines()
             .map(|l| {
                 let cols: Vec<u64> = l.split(' ').map(|v| v.parse().unwrap()).collect();
-                assert_eq!(cols.len(), 8);
+                assert_eq!(cols.len(), 12);
                 assert!(cols[0] >= 1_600_000_000);
                 cols[1..].to_vec()
             })
@@ -374,7 +418,7 @@ mod tests {
         s.tick(t + WINDOW);
         drop(s);
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(rows(&root), vec![vec![0, 12, 0, 0, 0, 0, 0]]);
+        assert_eq!(rows(&root), vec![vec![0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
     }
 
     #[test]
@@ -387,7 +431,7 @@ mod tests {
         s.remote_read(t + Duration::from_millis(100), 100);
         s.parse(t + Duration::from_millis(200), Duration::from_micros(7));
         s.remote_read(t + Duration::from_millis(350), 50);
-        s.queues(t + Duration::from_millis(400), 0, 3);
+        s.queues(t + Duration::from_millis(400), 0, 0);
         s.suppressed(t + Duration::from_millis(500), true);
         s.tick(t + WINDOW);
         s.tick(t + WINDOW + WINDOW);
@@ -395,7 +439,19 @@ mod tests {
         drop(s);
         assert_eq!(
             rows(root),
-            vec![vec![250_000_000, 150, 7_000, 2, 3, 400_000_000, 1]]
+            vec![vec![
+                250_000_000,
+                150,
+                7_000,
+                2,
+                3,
+                400_000_000,
+                1,
+                0,
+                0,
+                400_000_000,
+                1
+            ]]
         );
     }
 
@@ -411,7 +467,7 @@ mod tests {
         fs::remove_file(root.join("speed.disabled")).unwrap();
         s.remote_read(t + CACHE + CACHE + CACHE + Duration::from_millis(10), 5);
         drop(s);
-        assert_eq!(rows(root), vec![vec![0, 5, 0, 0, 0, 0, 0]]);
+        assert_eq!(rows(root), vec![vec![0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
     }
 
     #[test]
@@ -463,6 +519,122 @@ mod tests {
         s.tick(t + WINDOW);
         drop(s);
         assert_eq!(fs::metadata(&roll).unwrap().len(), MAX_LOG);
-        assert_eq!(rows(root), vec![vec![0, 9, 0, 0, 0, 0, 0]]);
+        assert_eq!(rows(root), vec![vec![0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn logs_busy_dispatch_remote_timing_and_overload() {
+        let d = dir("columns");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.busy(t, Duration::from_millis(20));
+        s.dispatch(t + Duration::from_millis(10), Duration::from_millis(30));
+        s.dispatch(t + Duration::from_millis(20), Duration::from_millis(12));
+        s.queues(t + Duration::from_millis(30), 0, 4);
+        s.queues(t + Duration::from_millis(90), 0, 0);
+        s.tick(t + WINDOW);
+        drop(s);
+        assert_eq!(
+            rows(root),
+            vec![vec![
+                0, 0, 0, 0, 4, 0, 0, 20_000_000, 30_000_000, 60_000_000, 1
+            ]]
+        );
+    }
+
+    #[test]
+    fn overload_flag_triggers_and_stays_clear() {
+        let d = dir("overload");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.busy(t, Duration::from_millis(1));
+        s.queues(t, 0, 1);
+        s.queues(t + Duration::from_millis(10), 0, 0);
+        s.tick(t + WINDOW);
+        s.busy(t + WINDOW, Duration::from_millis(17));
+        s.tick(t + 2 * WINDOW);
+        s.queues(t + 2 * WINDOW, 1, 0);
+        s.queues(t + 2 * WINDOW + Duration::from_millis(51), 0, 0);
+        s.tick(t + 3 * WINDOW);
+        s.suppressed(t + 3 * WINDOW, true);
+        s.tick(t + 4 * WINDOW);
+        drop(s);
+        let r = rows(root);
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0][10], 0);
+        assert_eq!(r[1][10], 1);
+        assert_eq!(r[2][10], 1);
+        assert_eq!(r[3][10], 1);
+    }
+
+    #[test]
+    fn long_idle_emits_single_window_without_idle_rows() {
+        let d = dir("continuous");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.remote_read(t, 4);
+        s.tick(t + 16 * WINDOW);
+        s.tick(t + 32 * WINDOW);
+        drop(s);
+        let r = rows(root);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0], vec![0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn short_busy_does_not_start_idle_window() {
+        let d = dir("busy");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.busy(t, Duration::from_millis(1));
+        s.tick(t + WINDOW);
+        s.queues(t + 2 * WINDOW, 0, 0);
+        drop(s);
+        assert!(!root.join("speed.log").exists());
+    }
+
+    #[test]
+    fn activity_after_long_idle_starts_new_window() {
+        let d = dir("active");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.remote_read(t, 4);
+        s.parse(t + Duration::from_millis(500), Duration::from_micros(3));
+        s.tick(t + 16 * WINDOW);
+        s.parse(
+            t + 16 * WINDOW + Duration::from_millis(100),
+            Duration::from_micros(2),
+        );
+        s.tick(t + 17 * WINDOW + Duration::from_millis(100));
+        drop(s);
+        let r = rows(root);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], vec![0, 4, 3_000, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[1], vec![0, 0, 2_000, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dispatch_and_remote_hold_overload_independently() {
+        let d = dir("dispatch");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.dispatch(t, Duration::from_millis(17));
+        s.tick(t + WINDOW);
+        s.queues(t + WINDOW, 0, 1);
+        s.queues(t + WINDOW + Duration::from_millis(51), 0, 0);
+        s.tick(t + 2 * WINDOW);
+        drop(s);
+        let r = rows(root);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0][8], 17_000_000);
+        assert_eq!(r[0][10], 1);
+        assert_eq!(r[1][9], 51_000_000);
+        assert_eq!(r[1][10], 1);
     }
 }

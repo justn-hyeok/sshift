@@ -13,6 +13,7 @@ const CREDIT: u8 = 1;
 const CLOSE: u8 = 2;
 const RESIZE: u8 = 3;
 const LIMIT: usize = 16 << 20;
+const STREAM: usize = 64 << 10;
 pub(super) const LOCAL_LIMIT: usize = 256 * 1024;
 pub(super) const REMOTE_LIMIT: usize = 256 * 1024;
 pub(super) const PREVIEW_RESERVE: usize = 16 * 1024;
@@ -97,6 +98,7 @@ pub(super) struct Link {
     next_scan: Option<Instant>,
     framed: [bool; 2],
     hello_id: Option<Value>,
+    continuation: Option<(u32, usize)>,
 }
 
 impl Link {
@@ -329,6 +331,40 @@ impl Link {
         next
     }
 
+    fn flood(&mut self, ch: u32) {
+        let Some(view) = self.views.get_mut(&ch) else {
+            return;
+        };
+        view.refresh(&mut self.local, ch);
+        if let Some(p) = &mut view.preview {
+            let restore = p.clear();
+            p.reset_input();
+            view.flush_snapshot(&mut self.local, ch);
+            if !restore.is_empty() {
+                view.display(&mut self.local, ch, &restore, 0);
+            }
+        } else {
+            view.flush_snapshot(&mut self.local, ch);
+        }
+    }
+
+    fn feed(&mut self, ch: u32, data: &[u8], last: bool) {
+        if last {
+            self.frame(true, ch, DATA, data);
+            return;
+        }
+        if data.is_empty() {
+            return;
+        }
+        if let Some(view) = self.views.get_mut(&ch) {
+            view.refresh(&mut self.local, ch);
+            if let Some(p) = &mut view.preview {
+                p.observe(data);
+            }
+        }
+        send(&mut self.local, ch, DATA, data);
+    }
+
     pub(super) fn parse(&mut self, incoming: bool, buf: &mut Vec<u8>) -> io::Result<()> {
         let mut rest = &buf[..];
         let side = usize::from(incoming);
@@ -370,7 +406,23 @@ impl Link {
                 }
             }
         }
-        while self.framed[side] && rest.len() >= 9 {
+        while self.framed[side] {
+            if incoming {
+                if let Some((ch, left)) = self.continuation {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let n = rest.len().min(left);
+                    let last = n == left;
+                    self.feed(ch, &rest[..n], last);
+                    rest = &rest[n..];
+                    self.continuation = (!last).then_some((ch, left - n));
+                    continue;
+                }
+            }
+            if rest.len() < 9 {
+                break;
+            }
             let n = u32::from_le_bytes(rest[5..9].try_into().unwrap()) as usize;
             if n > LIMIT {
                 return Err(io::Error::new(
@@ -378,15 +430,29 @@ impl Link {
                     "oversized Herdr frame",
                 ));
             }
+            let ch = u32::from_le_bytes(rest[..4].try_into().unwrap());
+            let kind = rest[4];
+            if incoming
+                && kind == DATA
+                && n > STREAM
+                && self.views.get(&ch).is_some_and(|v| v.preview.is_some())
+            {
+                rest = &rest[9..];
+                self.flood(ch);
+                let take = rest.len().min(n);
+                if take > 0 {
+                    self.feed(ch, &rest[..take], take == n);
+                    rest = &rest[take..];
+                }
+                if take < n {
+                    self.continuation = Some((ch, n - take));
+                }
+                continue;
+            }
             if rest.len() < n + 9 {
                 break;
             }
-            self.frame(
-                incoming,
-                u32::from_le_bytes(rest[..4].try_into().unwrap()),
-                rest[4],
-                &rest[9..9 + n],
-            );
+            self.frame(incoming, ch, kind, &rest[9..9 + n]);
             rest = &rest[9 + n..];
         }
         buf.drain(..buf.len() - rest.len());

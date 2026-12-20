@@ -698,3 +698,163 @@ fn tab_grant_does_not_cross_to_a_new_channel() {
     assert!(link.local.make_contiguous().ends_with(b"ok"));
     assert!(link.views[&2].enabled);
 }
+
+fn frame_bytes(ch: u32, kind: u8, data: &[u8]) -> Vec<u8> {
+    let mut q = Queue::new();
+    send(&mut q, ch, kind, data);
+    q.into_iter().collect()
+}
+
+#[test]
+fn large_preview_data_streams_across_reads_with_credit() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let payload = vec![b'x'; STREAM + 8];
+    let mut wire = frame_bytes(2, DATA, &payload);
+    wire.extend(frame_bytes(2, DATA, b"tail"));
+    let mut buf = wire[..9 + 32].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(link.continuation, Some((2, payload.len() - 32)));
+    assert_eq!(test_terminal_data(&link.local), &payload[..32]);
+    buf.extend_from_slice(&wire[9 + 32..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(link.continuation.is_none());
+    assert_eq!(
+        test_terminal_data(&link.local),
+        [payload.as_slice(), b"tail"].concat()
+    );
+    assert_eq!(link.views[&2].extra, 0);
+    link.remote.clear();
+    let credit = (payload.len() + b"tail".len()) as u32;
+    link.frame(false, 2, CREDIT, &credit.to_le_bytes());
+    let mut expected = Queue::new();
+    send(&mut expected, 2, CREDIT, &credit.to_le_bytes());
+    assert_eq!(link.remote, expected);
+
+    let payload = vec![b'y'; STREAM + 8];
+    let wire = frame_bytes(2, DATA, &payload);
+    let mut buf = wire[..9 + 4].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    link.frame(false, 2, RESIZE, &[81, 0, 10, 0]);
+    buf.extend_from_slice(&wire[9 + 4..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(link.continuation.is_none());
+
+    let payload = vec![b'z'; STREAM + 8];
+    let wire = frame_bytes(2, DATA, &payload);
+    let mut buf = wire[..9 + 4].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    link.frame(false, 2, CLOSE, b"");
+    assert!(link.views.is_empty());
+    buf.extend_from_slice(&wire[9 + 4..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(link.continuation.is_none());
+}
+
+#[test]
+fn unknown_and_control_large_data_wait_for_the_complete_frame() {
+    let mut link = Link::default();
+    link.parse(
+        true,
+        &mut b"{\"id\":1,\"result\":{\"framed\":true}}\n".to_vec(),
+    )
+    .unwrap();
+    link.local.clear();
+    for ch in [0u32, 7] {
+        let payload = vec![b'y'; STREAM + 4];
+        let wire = frame_bytes(ch, DATA, &payload);
+        let mut buf = wire[..9 + 50].to_vec();
+        link.parse(true, &mut buf).unwrap();
+        assert_eq!(buf.len(), 9 + 50);
+        assert!(link.local.is_empty());
+        assert!(link.continuation.is_none());
+        buf.extend_from_slice(&wire[9 + 50..]);
+        link.parse(true, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        let mut expected = Queue::new();
+        send(&mut expected, ch, DATA, &payload);
+        assert_eq!(link.local, expected);
+        link.local.clear();
+    }
+}
+
+#[test]
+fn unfinished_stream_blocks_keys_until_a_fresh_safe_prompt() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let prompt = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"a");
+    assert_eq!(link.local.back(), Some(&b'a'));
+    let mut payload = prompt.as_bytes().to_vec();
+    payload.resize(STREAM + 64, b'x');
+    let wire = frame_bytes(2, DATA, &payload);
+    let mut buf = wire[..9 + prompt.len()].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    assert!(link.continuation.is_some());
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 2, DATA, b"z");
+    assert!(link.local.is_empty(), "speculative key during stream");
+    let mut expected = Queue::new();
+    send(&mut expected, 2, DATA, b"z");
+    assert_eq!(link.remote, expected);
+    buf.extend_from_slice(&wire[9 + prompt.len()..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(link.continuation.is_none());
+    link.local.clear();
+    link.remote.clear();
+    link.frame(false, 2, DATA, b"q");
+    assert!(link.local.is_empty(), "stale prompt after stream");
+    link.frame(true, 2, DATA, b"\x1b[2J");
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"x");
+    assert_eq!(link.local.back(), Some(&b'x'));
+
+    let mut secret = vec![b' '; STREAM];
+    secret.extend_from_slice(b"\x1b[2;1HPassword:");
+    link.parse(true, &mut frame_bytes(2, DATA, &secret))
+        .unwrap();
+    link.local.clear();
+    link.frame(false, 2, DATA, b"s");
+    assert!(link.local.is_empty(), "secret prompt after stream");
+    link.frame(true, 2, DATA, b"\x1b[2J");
+    link.frame(true, 2, DATA, prompt.as_bytes());
+    link.local.clear();
+    link.frame(false, 2, DATA, b"t");
+    assert_eq!(link.local.back(), Some(&b't'));
+
+    let path = link.views[&2].permit.clone().unwrap();
+    let payload = vec![b'x'; STREAM + 8];
+    let wire = frame_bytes(2, DATA, &payload);
+    let mut buf = wire[..9 + 8].to_vec();
+    link.parse(true, &mut buf).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    buf.extend_from_slice(&wire[9 + 8..]);
+    link.parse(true, &mut buf).unwrap();
+    assert!(!link.views[&2].enabled);
+    link.local.clear();
+    link.frame(false, 2, DATA, b"Q");
+    assert!(link.local.is_empty(), "revoked during stream");
+}
+
+#[test]
+fn streamed_preview_still_rejects_oversize() {
+    let mut link = Link::default();
+    let _grant = attach(&mut link);
+    link.framed[1] = true;
+    let mut buf = Vec::new();
+    buf.extend(2u32.to_le_bytes());
+    buf.push(DATA);
+    buf.extend(((LIMIT + 1) as u32).to_le_bytes());
+    buf.extend_from_slice(&[0; 32]);
+    assert!(link.parse(true, &mut buf).is_err());
+}

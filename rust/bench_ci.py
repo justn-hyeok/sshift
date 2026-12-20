@@ -109,6 +109,13 @@ def transcript(a, b):
     ).encode()
 
 
+def scroll_steps(trial):
+    steps = [("AAAA", "BBBB"), ("BBBB", "CCCC")]
+    if trial["metric"] == "scroll/400":
+        steps.extend([("CCCC", "DDDD"), ("DDDD", "EEEE")])
+    return steps
+
+
 def ack_token(n):
     return ACK_FMT % n
 
@@ -153,6 +160,7 @@ def counts(mode):
         "extra": 4,
         "delay_n": 5,
         "delays": (0, 50, 100, 200, 400),
+        "scroll_burst_n": 5,
         "outputs": (4 << 20, 16 << 20),
         "budget": 170.0,
     }
@@ -197,6 +205,8 @@ def plan(mode):
     for delay in c["delays"]:
         for _ in range(c["delay_n"]):
             add("type", "delay/%d" % delay, b"z", b"z", delay_ms=delay)
+    for _ in range(c.get("scroll_burst_n", 0)):
+        add("scroll", "scroll/400", WHEEL * 3, WHEEL_MARK, delay_ms=400)
     for n in c["outputs"]:
         tag = b"W4" if n == 4 << 20 else b"W6"
         add("out", "output/%dMiB" % (n >> 20), tag, None, out_n=n)
@@ -233,9 +243,11 @@ def peer():
     for i, trial in enumerate(trials, 1):
         dl = time.monotonic() + (40 if trial["kind"] == "out" else 15)
         if trial["kind"] == "scroll":
-            write_all(1, transcript("AAAA", "BBBB"))
-            expect(0, HS, dl)
-            write_all(1, transcript("BBBB", "CCCC"))
+            steps = scroll_steps(trial)
+            for j, (a, b) in enumerate(steps):
+                write_all(1, transcript(a, b))
+                if j + 1 < len(steps):
+                    expect(0, HS, dl)
         if trial["kind"] == "backspace":
             write_all(1, blank())
         if trial["kind"] in ("enter", "backspace"):
@@ -372,9 +384,11 @@ def run_trial(io, trial, idx):
         io.write(trial["inp"])
         return run_output(io, trial, ack)
     if trial["kind"] == "scroll":
-        consume(io, transcript("AAAA", "BBBB"))
-        io.write(HS)
-        consume(io, transcript("BBBB", "CCCC"))
+        steps = scroll_steps(trial)
+        for j, (a, b) in enumerate(steps):
+            consume(io, transcript(a, b))
+            if j + 1 < len(steps):
+                io.write(HS)
     if trial["kind"] == "backspace":
         consume(io, blank())
     if trial["kind"] in ("enter", "backspace"):
@@ -482,6 +496,12 @@ def validate(doc, mode, cfg, binary_bytes):
                     raise ValueError("%s.%s" % (key, field))
             if row["n"] != cfg["delay_n"]:
                 raise ValueError("%s.n" % key)
+        if key == "scroll/400":
+            for field in ("ack_p50", "ack_p95", "ack_p99", "previews"):
+                if field not in row:
+                    raise ValueError("%s.%s" % (key, field))
+            if row["n"] != cfg.get("scroll_burst_n"):
+                raise ValueError("%s.n" % key)
         if key.startswith("typing/") and "previews" not in row:
             raise ValueError("%s.previews" % key)
         if (
@@ -495,6 +515,8 @@ def validate(doc, mode, cfg, binary_bytes):
     for delay in cfg["delays"]:
         if "delay/%d" % delay not in metrics:
             raise ValueError("delay/%d" % delay)
+    if cfg.get("scroll_burst_n") and "scroll/400" not in metrics:
+        raise ValueError("scroll/400")
     for n in cfg["outputs"]:
         if "output/%dMiB" % (n >> 20) not in metrics:
             raise ValueError("output")
@@ -586,6 +608,8 @@ def run_bench(binary, mode):
                 order.append(key)
         for delay in cfg["delays"]:
             order.append("delay/%d" % delay)
+        if cfg.get("scroll_burst_n"):
+            order.append("scroll/400")
         for n in cfg["outputs"]:
             order.append("output/%dMiB" % (n >> 20))
         for extra in buckets:
@@ -595,7 +619,7 @@ def run_bench(binary, mode):
             row = buckets[key]
             if key.startswith("output/"):
                 metrics[key] = summarize(row["first"])
-            elif key.startswith("delay/"):
+            elif key.startswith("delay/") or key == "scroll/400":
                 metrics[key] = summarize(
                     row["first"], previews=row["previews"], ack=row["ack"]
                 )
