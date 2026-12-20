@@ -1104,3 +1104,80 @@ fn wheel_preview_empty_first_diff_falls_back_for_restore() {
     assert_eq!(screen_rows(display.screen(), 80), origin);
     assert_eq!(display.screen().cursor_position(), cursor);
 }
+
+fn primed_local() -> (Preview, Preview) {
+    let mut cached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    cached.screen(&prompt("codex", "ab"));
+    let mut uncached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    uncached.screen(&prompt("codex", "ab"));
+    uncached.drop_local_preview();
+    (cached, uncached)
+}
+
+#[test]
+fn local_preview_matches_uncached_click_enter_type_backspace() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let (mut cached, mut uncached) = primed_local();
+    let click = cached.key(b"\x1b[<0;1;1M");
+    assert_eq!(click, uncached.key(b"\x1b[<0;1;1M"));
+    assert!(click.windows(4).any(|w| w == b"\x1b[7m"));
+    assert_eq!(cached.restore, uncached.restore);
+    assert_eq!(cached.expire(later), uncached.expire(later));
+
+    let (mut cached, mut uncached) = primed_local();
+    let typed = cached.key(b"x");
+    assert_eq!(typed, uncached.key(b"x"));
+    assert!(!typed.is_empty());
+    assert_eq!(cached.restore, uncached.restore);
+
+    let (mut cached, mut uncached) = primed_local();
+    let back = cached.key(b"\x7f");
+    assert_eq!(back, uncached.key(b"\x7f"));
+    assert!(!back.is_empty());
+    assert_eq!(cached.restore, uncached.restore);
+
+    let (mut cached, mut uncached) = primed_local();
+    assert_eq!(cached.key(b"z"), uncached.key(b"z"));
+    let enter = cached.key(b"\r");
+    assert_eq!(enter, uncached.key(b"\r"));
+    assert!(enter.windows("↵".len()).any(|w| w == "↵".as_bytes()));
+    assert_eq!(cached.restore, uncached.restore);
+}
+
+#[test]
+fn local_preview_invalidates_on_screen_and_still_matches() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut cached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut uncached = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&cached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m")));
+    uncached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[31m"));
+    let old = screen_rows(display.screen(), 80);
+    display.process(&cached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[34m")));
+    uncached.screen(&styled_transcript_frame("AAAA", "BBBB", "\x1b[34m"));
+    uncached.drop_local_preview();
+    let before = screen_rows(display.screen(), 80);
+    assert_ne!(before, old);
+
+    let click = cached.key(b"\x1b[<0;1;1M");
+    assert_eq!(click, uncached.key(b"\x1b[<0;1;1M"));
+    display.process(&click);
+    let restored = cached.expire(later);
+    assert_eq!(restored, uncached.expire(later));
+    display.process(&restored);
+    assert_eq!(screen_rows(display.screen(), 80), before);
+
+    cached.screen(&prompt("codex", "ab"));
+    uncached.screen(&prompt("codex", "ab"));
+    uncached.drop_local_preview();
+    assert_eq!(cached.key(b"x"), uncached.key(b"x"));
+    cached.screen(&prompt("codex", "ab"));
+    uncached.screen(&prompt("codex", "ab"));
+    uncached.drop_local_preview();
+    assert_eq!(cached.key(b"\x7f"), uncached.key(b"\x7f"));
+    cached.screen(&prompt("codex", "ab"));
+    uncached.screen(&prompt("codex", "ab"));
+    uncached.drop_local_preview();
+    assert_eq!(cached.key(b"z"), uncached.key(b"z"));
+    assert_eq!(cached.key(b"\r"), uncached.key(b"\r"));
+}

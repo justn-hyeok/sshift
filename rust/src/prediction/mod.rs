@@ -22,6 +22,7 @@ const SMALL_SCROLL: usize = 7;
 const MIN_LARGE_OVERLAP: usize = 2;
 const GESTURE: Duration = Duration::from_millis(600);
 const WHEEL_PREVIEW_LIMIT: usize = 64 * 1024;
+const SEPARATOR_LIMIT: usize = 16 * 1024;
 
 #[derive(Default)]
 struct WheelPreview {
@@ -30,6 +31,30 @@ struct WheelPreview {
     up_back: Option<Vec<u8>>,
     down_back: Option<Vec<u8>>,
     restore: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct TypeOffsets {
+    end_byte: usize,
+    end_width: usize,
+    prev_byte: usize,
+    prev_width: usize,
+}
+
+#[derive(Default)]
+struct LocalPreview {
+    typing: Option<TypeOffsets>,
+    separator: Option<(u16, Vec<u8>)>,
+}
+
+impl LocalPreview {
+    #[cfg(test)]
+    fn retained(&self) -> usize {
+        self.separator
+            .as_ref()
+            .map(|(_, b)| b.capacity())
+            .unwrap_or(0)
+    }
 }
 
 impl WheelPreview {
@@ -178,6 +203,7 @@ pub(crate) struct Preview {
     painted_scroll: Option<i32>,
     gesture_until: Option<Instant>,
     wheel_preview: WheelPreview,
+    local_preview: LocalPreview,
 }
 
 impl Preview {
@@ -209,6 +235,7 @@ impl Preview {
             painted_scroll: None,
             gesture_until: None,
             wheel_preview: WheelPreview::default(),
+            local_preview: LocalPreview::default(),
         }
     }
 
@@ -270,6 +297,7 @@ impl Preview {
             self.drop_gesture();
         }
         self.drop_wheel_preview();
+        self.drop_local_preview();
         std::mem::take(&mut self.restore)
     }
 
@@ -378,6 +406,7 @@ impl Preview {
     pub fn observe(&mut self, data: &[u8]) {
         self.transcript_fresh = false;
         self.drop_wheel_preview();
+        self.drop_local_preview();
         self.frame.feed(&mut self.parser, data, self.agent.marker());
     }
 
@@ -460,6 +489,7 @@ impl Preview {
         if movement.is_some_and(|m| m != 0) {
             self.prepare_wheel_preview();
         }
+        self.prepare_local_preview();
         if self.pending.deadline().is_some() {
             out.extend(self.draw(None));
         }
@@ -503,6 +533,10 @@ impl Preview {
         self.wheel_preview = WheelPreview::default();
     }
 
+    fn drop_local_preview(&mut self) {
+        self.local_preview = LocalPreview::default();
+    }
+
     fn clear_caches(&mut self) {
         self.history.clear();
         self.history_bytes = 0;
@@ -510,12 +544,23 @@ impl Preview {
         self.future_bytes = 0;
         self.transcript_fresh = false;
         self.drop_wheel_preview();
+        self.drop_local_preview();
     }
 
-    fn set_transcript(&mut self, transcript: Vec<Vec<u8>>, lines: Vec<String>) {
+    fn set_transcript(
+        &mut self,
+        transcript: Vec<Vec<u8>>,
+        lines: Vec<String>,
+        separator: Option<Vec<u8>>,
+    ) {
         self.transcript = transcript;
         self.transcript_fresh = true;
         self.lines = lines;
+        let row = self.region.map(|(_, _, first)| first.saturating_sub(1));
+        self.local_preview.separator = match (row, separator) {
+            (Some(r), Some(buf)) if buf.len() <= SEPARATOR_LIMIT => Some((r, buf)),
+            _ => None,
+        };
     }
 
     fn record(&mut self, first: u16) -> Option<i32> {
@@ -536,18 +581,30 @@ impl Preview {
             self.transcript_fresh = false;
             return Some(0);
         }
-        let current: Vec<Vec<u8>> = s.rows_formatted(0, cols).take(end.into()).collect();
+        let (current, separator) = {
+            let mut rows = s.rows_formatted(0, cols);
+            let current: Vec<Vec<u8>> = rows.by_ref().take(end.into()).collect();
+            let separator = if cells(s, end, 0, cols)
+                .chars()
+                .all(|v| matches!(v, ' ' | '─'))
+            {
+                rows.next()
+            } else {
+                None
+            };
+            (current, separator)
+        };
         if self.region != Some(ident) {
             self.clear_caches();
             self.region = Some(ident);
-            self.set_transcript(current, lines);
+            self.set_transcript(current, lines, separator);
             return None;
         }
         let forward = scroll_shift(&self.lines, &lines);
         let reverse = scroll_shift(&lines, &self.lines);
         if forward.is_some() && reverse.is_some() {
             self.clear_caches();
-            self.set_transcript(current, lines);
+            self.set_transcript(current, lines, separator);
             return None;
         }
         if let Some(n) = forward {
@@ -567,7 +624,7 @@ impl Preview {
             for row in std::mem::take(&mut self.transcript).into_iter().take(n) {
                 self.push_history(row);
             }
-            self.set_transcript(current, lines);
+            self.set_transcript(current, lines, separator);
             return Some(n as i32);
         }
         if let Some(n) = reverse {
@@ -591,7 +648,7 @@ impl Preview {
             {
                 self.push_future_front(row);
             }
-            self.set_transcript(current, lines);
+            self.set_transcript(current, lines, separator);
             return Some(-(n as i32));
         }
         let len = lines.len();
@@ -603,11 +660,11 @@ impl Preview {
         {
             self.future.clear();
             self.future_bytes = 0;
-            self.set_transcript(current, lines);
+            self.set_transcript(current, lines, separator);
             return Some(0);
         }
         self.clear_caches();
-        self.set_transcript(current, lines);
+        self.set_transcript(current, lines, separator);
         None
     }
 }
@@ -829,5 +886,25 @@ mod extra_tests {
         p.push_history(vec![b'z'; 40_000]);
         p.prepare_wheel_preview();
         assert_eq!(p.wheel_preview.retained(), 0);
+    }
+
+    #[test]
+    fn separator_cache_skips_non_rule_and_oversized() {
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        p.parser.process(b"a\r\nb\r\nhello");
+        p.record(3);
+        assert!(p.local_preview.separator.is_none());
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        p.parser.process("a\r\nb\r\n────────".as_bytes());
+        p.record(3);
+        assert!(p.local_preview.separator.is_some());
+        assert!(p.local_preview.retained() <= SEPARATOR_LIMIT);
+        p.region = Some((24, 80, 3));
+        p.set_transcript(
+            vec![b"a".to_vec(), b"b".to_vec()],
+            vec!["a".into(), "b".into()],
+            Some(vec![b'x'; SEPARATOR_LIMIT + 1]),
+        );
+        assert!(p.local_preview.separator.is_none());
     }
 }

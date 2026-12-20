@@ -41,7 +41,32 @@ impl Preview {
         restore.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
     }
 
+    fn formatted_row(&self, row: u16) -> Option<&[u8]> {
+        if !self.transcript_fresh {
+            return None;
+        }
+        let (rows, cols) = self.parser.screen().size();
+        let first = self.draft.as_ref()?.first;
+        if self.region != Some((rows, cols, first)) {
+            return None;
+        }
+        if let Some((r, bytes)) = &self.local_preview.separator {
+            if *r == row {
+                return Some(bytes);
+            }
+        }
+        self.transcript.get(usize::from(row)).map(Vec::as_slice)
+    }
+
     fn restore_rows(&self, start: u16, end: u16) -> Vec<u8> {
+        if start == end {
+            if let Some(bytes) = self.formatted_row(start) {
+                let mut restore = Vec::with_capacity(bytes.len() + 64);
+                Self::paint_row(&mut restore, start, bytes);
+                self.finish_restore(&mut restore);
+                return restore;
+            }
+        }
         let s = self.parser.screen();
         let (_, cols) = s.size();
         let mut restore = Vec::new();
@@ -347,6 +372,33 @@ impl Preview {
         Some(paint.clone())
     }
 
+    // Prepared variants are valid only until the next observe.
+    pub(super) fn prepare_local_preview(&mut self) {
+        self.local_preview.typing = None;
+        if !self.recognized() || self.incomplete() || self.pending.submitting {
+            return;
+        }
+        let Some(d) = self.draft.as_ref() else {
+            return;
+        };
+        if d.text.chars().any(combining) {
+            return;
+        }
+        let cols = self.parser.screen().size().1;
+        if d.text.width() + 3 >= usize::from(cols) {
+            return;
+        }
+        let end_byte = d.text.len();
+        let end_width = d.text.width();
+        let prev_byte = cluster(&d.text, end_byte);
+        self.local_preview.typing = Some(super::TypeOffsets {
+            end_byte,
+            end_width,
+            prev_byte,
+            prev_width: d.text[..prev_byte].width(),
+        });
+    }
+
     fn paint_separator_mark(
         paint: &mut Vec<u8>,
         cols: u16,
@@ -491,12 +543,13 @@ impl Preview {
             self.drop_gesture();
             return Vec::new();
         }
-        paint.extend(self.parser.screen().attributes_formatted());
         if !self.submit_hint {
-            let (y, x) = self.parser.screen().cursor_position();
-            paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
-        } else if let Some((y, x)) = self.overlay_cursor() {
-            paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
+            self.finish_restore(&mut paint);
+        } else {
+            paint.extend(self.parser.screen().attributes_formatted());
+            if let Some((y, x)) = self.overlay_cursor() {
+                paint.extend(format!("\x1b[{};{}H", y + 1, x + 1).bytes());
+            }
         }
         if let Some((top, bottom)) = capture {
             self.prepend_wheel_restore(top, bottom);
@@ -562,18 +615,34 @@ impl Preview {
             paint.extend(format!("\x1b[{};3H\x1b[K{body}", d.row + 1).bytes());
             return paint;
         }
-        let common: usize = line
-            .chars()
-            .zip(d.text.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
-            .sum();
-        let start = if line[common..].chars().next().is_some_and(combining) {
-            cluster(&line, common)
-        } else {
-            common
+        let typing = self.local_preview.typing;
+        let (start, col) = match typing {
+            Some(t) if !line.chars().any(combining) && line.strip_prefix(&d.text).is_some() => {
+                (t.end_byte, t.end_width + 2)
+            }
+            Some(t)
+                if !line.chars().any(combining)
+                    && t.prev_byte < t.end_byte
+                    && line.len() == t.prev_byte
+                    && d.text.starts_with(&line) =>
+            {
+                (t.prev_byte, t.prev_width + 2)
+            }
+            _ => {
+                let common: usize = line
+                    .chars()
+                    .zip(d.text.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(c, _)| c.len_utf8())
+                    .sum();
+                let start = if line[common..].chars().next().is_some_and(combining) {
+                    cluster(&line, common)
+                } else {
+                    common
+                };
+                (start, line[..start].width() + 2)
+            }
         };
-        let col = line[..start].width() + 2;
         let old = if d.text.is_empty() {
             &d.hint
         } else {

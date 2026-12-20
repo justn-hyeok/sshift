@@ -203,6 +203,13 @@ cursor keep prediction fail-closed and do not inject overlay bytes. A
 completed sparse echo can restore the overlay. Granted SGR left-click reports
 may flash a reversible local cue.
 
+For simple typing and Backspace, the renderer reuses character positions
+from the current prompt. A left click can reuse a freshly formatted row
+to undo its highlight. Enter can reuse the separator above the prompt
+(up to 16 KiB) to undo its marker. New remote output invalidates these
+shortcuts, even when only the colors change. The markers acknowledge
+local input. Only the remote application can confirm the action.
+
 For tracked Herdr preview channels, the development build streams DATA
 frames larger than 64 KiB as bytes arrive. Between reads, the relay can
 forward keys to SSH. It clears any overlay and suspends prediction during
