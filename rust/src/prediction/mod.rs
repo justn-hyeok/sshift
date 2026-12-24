@@ -20,6 +20,9 @@ const CACHE_ROWS: usize = 4096;
 const CACHE_BYTES: usize = 2 * 1024 * 1024;
 const SMALL_SCROLL: usize = 7;
 const MIN_LARGE_OVERLAP: usize = 2;
+const MAX_EDGE: usize = 3;
+const MAX_TAIL_EDIT: usize = 4;
+const MIN_STABLE_BODY: usize = 3;
 const GESTURE: Duration = Duration::from_millis(600);
 const WHEEL_PREVIEW_LIMIT: usize = 64 * 1024;
 const SEPARATOR_LIMIT: usize = 16 * 1024;
@@ -176,6 +179,72 @@ fn scroll_shift(old: &[String], new: &[String]) -> Option<usize> {
     Some(n)
 }
 
+fn distinct_nonblank(lines: &[String]) -> usize {
+    let mut seen = [""; MIN_STABLE_BODY];
+    let mut n = 0;
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || (0..n).any(|i| seen[i] == t) {
+            continue;
+        }
+        seen[n] = t;
+        n += 1;
+        if n == MIN_STABLE_BODY {
+            return n;
+        }
+    }
+    n
+}
+
+fn scroll_band(old: &[String], new: &[String]) -> Option<(usize, usize, usize)> {
+    if old.len() != new.len() || old.len() < 2 {
+        return None;
+    }
+    let len = old.len();
+    if let Some(n) = scroll_shift(old, new) {
+        return Some((n, 0, len));
+    }
+    let mut found = None;
+    let max_edge = MAX_EDGE.min(len);
+    for start in 0..=max_edge {
+        if start > 0 && old[start - 1] != new[start - 1] {
+            break;
+        }
+        for footer in 0..=max_edge {
+            if start == 0 && footer == 0 {
+                continue;
+            }
+            let end = match len.checked_sub(footer) {
+                Some(end) if end >= start + 2 => end,
+                _ => continue,
+            };
+            let Some(n) = scroll_shift(&old[start..end], &new[start..end]) else {
+                continue;
+            };
+            if distinct_nonblank(&old[start + n..end]) < MIN_LARGE_OVERLAP {
+                continue;
+            }
+            match found {
+                None => found = Some((n, start, end)),
+                Some((n0, s0, e0)) if n0 == n => {
+                    if end - start > e0 - s0 {
+                        found = Some((n, start, end));
+                    }
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
+#[derive(Clone, Copy)]
+enum NudgeReason {
+    Outside,
+    Layout,
+    Cache,
+}
+
 pub(crate) struct Preview {
     parser: Parser,
     agent: Agent,
@@ -196,9 +265,12 @@ pub(crate) struct Preview {
     transcript_fresh: bool,
     lines: Vec<String>,
     region: Option<(u16, u16, u16)>,
+    band: Option<(u16, u16)>,
     scroll: i32,
+    outstanding: i32,
     click: Option<(u16, u16)>,
     nudge: Option<bool>,
+    last_nudge: Option<NudgeReason>,
     submit_hint: bool,
     painted_scroll: Option<i32>,
     gesture_until: Option<Instant>,
@@ -228,9 +300,12 @@ impl Preview {
             transcript_fresh: false,
             lines: Vec::new(),
             region: None,
+            band: None,
             scroll: 0,
+            outstanding: 0,
             click: None,
             nudge: None,
+            last_nudge: None,
             submit_hint: false,
             painted_scroll: None,
             gesture_until: None,
@@ -253,11 +328,38 @@ impl Preview {
 
     fn drop_gesture(&mut self) {
         self.scroll = 0;
+        self.outstanding = 0;
         self.click = None;
         self.nudge = None;
         self.submit_hint = false;
         self.painted_scroll = None;
         self.gesture_until = None;
+    }
+
+    fn gesture_remaining(&self, movement: Option<i32>) -> Option<i32> {
+        let s = self.scroll;
+        match movement {
+            None => None,
+            Some(0) if s != 0 || self.outstanding != 0 => Some(s),
+            Some(m) => {
+                let n = s.checked_add(m)?;
+                if s != 0 && (m > 0) != (s > 0) && n != 0 && (n > 0) == (s > 0) {
+                    return Some(n);
+                }
+                let original = self.outstanding != 0
+                    && (m > 0) != (self.outstanding > 0)
+                    && m.unsigned_abs() <= self.outstanding.unsigned_abs();
+                original.then_some(n)
+            }
+        }
+    }
+
+    fn take_outstanding(&mut self, m: i32) {
+        if self.outstanding == 0 || m == 0 || (m > 0) == (self.outstanding > 0) {
+            return;
+        }
+        let take = m.unsigned_abs().min(self.outstanding.unsigned_abs()) as i32;
+        self.outstanding -= take * self.outstanding.signum();
     }
 
     fn drop_history(&mut self) {
@@ -382,7 +484,7 @@ impl Preview {
     }
 
     pub fn painted_wheel(&self) -> bool {
-        self.painted_scroll.is_some()
+        (self.painted_scroll.is_some() || self.outstanding != 0)
             && self.click.is_none()
             && self.nudge.is_none()
             && !self.submit_hint
@@ -417,6 +519,14 @@ impl Preview {
     pub fn screen(&mut self, data: &[u8]) -> Vec<u8> {
         let active_wheel = self.painted_wheel();
         let mut out = std::mem::take(&mut self.restore);
+        if active_wheel
+            && self.pending.keys.is_empty()
+            && !self.pending.submitting
+            && !self.incomplete()
+            && data.starts_with(b"\x1b[?2026h\x1b[2J\x1b[1;1H")
+        {
+            out.clear();
+        }
         out.extend_from_slice(data);
 
         self.observe(data);
@@ -461,28 +571,25 @@ impl Preview {
                     .is_some_and(|(_, c, f)| c == cols && f == current.first)
                 && self.transcript.len() == usize::from(end);
             let remaining = if region_ok && self.gesture_until.is_some_and(|t| t > Instant::now()) {
-                match movement {
-                    None => None,
-                    Some(0) if self.scroll != 0 => Some(self.scroll),
-                    Some(m) if self.scroll != 0 && (m > 0) != (self.scroll > 0) => {
-                        let s = self.scroll;
-                        match s.checked_add(m) {
-                            Some(n) if n != 0 && (n > 0) == (s > 0) => Some(n),
-                            _ => None,
-                        }
-                    }
-                    Some(_) => None,
-                }
+                self.gesture_remaining(movement)
             } else {
                 None
             };
             let remaining = remaining
                 .filter(|&r| r <= self.history.len() as i32 && r >= -(self.future.len() as i32));
             match remaining {
+                Some(0) if self.scroll == 0 => {}
                 Some(r) => {
+                    self.take_outstanding(movement.unwrap_or(0));
                     self.scroll = r;
                     self.painted_scroll = None;
-                    redraw = true;
+                    if r == 0 {
+                        if self.outstanding == 0 {
+                            self.drop_gesture();
+                        }
+                    } else {
+                        redraw = true;
+                    }
                 }
                 None => self.drop_gesture(),
             }
@@ -547,8 +654,33 @@ impl Preview {
         self.future.clear();
         self.future_bytes = 0;
         self.transcript_fresh = false;
+        self.band = None;
         self.drop_wheel_preview();
         self.drop_local_preview();
+    }
+
+    fn moving_band(&self) -> (usize, usize) {
+        let len = self.transcript.len();
+        match self.band {
+            Some((start, end)) => {
+                let start = usize::from(start);
+                let end = usize::from(end);
+                if start < end && end <= len {
+                    (start, end)
+                } else {
+                    (0, len)
+                }
+            }
+            None => (0, len),
+        }
+    }
+
+    fn apply_band(&mut self, band: (usize, usize)) {
+        let band = (band.0 as u16, band.1 as u16);
+        if self.band.is_some_and(|prev| prev != band) {
+            self.clear_caches();
+        }
+        self.band = Some(band);
     }
 
     fn set_transcript(
@@ -565,6 +697,34 @@ impl Preview {
             (Some(r), Some(buf)) if buf.len() <= SEPARATOR_LIMIT => Some((r, buf)),
             _ => None,
         };
+    }
+
+    fn inplace_keep(&self, lines: &[String]) -> Option<bool> {
+        let old = &self.lines;
+        if old.len() != lines.len() {
+            return None;
+        }
+        let len = old.len();
+        let prefix = old.iter().zip(lines).position(|(a, b)| a != b)?;
+        let tail = len - prefix;
+        if tail > MAX_TAIL_EDIT {
+            return None;
+        }
+        let (body_start, body_end) = self.moving_band();
+        let drop_future = !(body_end < len && prefix >= body_end);
+        if tail == 1 {
+            return old[..prefix]
+                .iter()
+                .any(|line| !line.trim().is_empty())
+                .then_some(drop_future);
+        }
+        let unchanged = old.iter().zip(lines).filter(|(a, b)| a == b).count();
+        if unchanged * 2 <= len {
+            return None;
+        }
+        let from = body_start.min(prefix);
+        let to = prefix.min(body_end);
+        (from <= to && distinct_nonblank(&old[from..to]) >= MIN_STABLE_BODY).then_some(drop_future)
     }
 
     fn record(&mut self, first: u16) -> Option<i32> {
@@ -604,16 +764,24 @@ impl Preview {
             self.set_transcript(current, lines, separator);
             return None;
         }
-        let forward = scroll_shift(&self.lines, &lines);
-        let reverse = scroll_shift(&lines, &self.lines);
+        if let Some(drop_future) = self.inplace_keep(&lines) {
+            if drop_future {
+                self.future.clear();
+                self.future_bytes = 0;
+            }
+            self.set_transcript(current, lines, separator);
+            return Some(0);
+        }
+        let forward = scroll_band(&self.lines, &lines);
+        let reverse = scroll_band(&lines, &self.lines);
         if forward.is_some() && reverse.is_some() {
             self.clear_caches();
             self.set_transcript(current, lines, separator);
             return None;
         }
-        if let Some(n) = forward {
-            let len = current.len();
-            let incoming = &current[len - n..];
+        if let Some((n, start, band_end)) = forward {
+            self.apply_band((start, band_end));
+            let incoming = &current[band_end - n..band_end];
             let k = self.future.len().min(n);
             if (0..k).all(|i| self.future[i] == incoming[i]) {
                 for _ in 0..k {
@@ -625,16 +793,21 @@ impl Preview {
                 self.future.clear();
                 self.future_bytes = 0;
             }
-            for row in std::mem::take(&mut self.transcript).into_iter().take(n) {
+            for row in std::mem::take(&mut self.transcript)
+                .into_iter()
+                .skip(start)
+                .take(n)
+            {
                 self.push_history(row);
             }
             self.set_transcript(current, lines, separator);
             return Some(n as i32);
         }
-        if let Some(n) = reverse {
+        if let Some((n, start, band_end)) = reverse {
+            self.apply_band((start, band_end));
             let h = self.history.len();
             let k = h.min(n);
-            let incoming = &current[..n];
+            let incoming = &current[start..start + n];
             if (0..k).all(|i| self.history[h - k + i] == incoming[n - k + i]) {
                 for _ in 0..k {
                     if let Some(row) = self.history.pop_back() {
@@ -647,6 +820,8 @@ impl Preview {
             }
             for row in std::mem::take(&mut self.transcript)
                 .into_iter()
+                .skip(start)
+                .take(band_end - start)
                 .rev()
                 .take(n)
             {
@@ -654,18 +829,6 @@ impl Preview {
             }
             self.set_transcript(current, lines, separator);
             return Some(-(n as i32));
-        }
-        let len = lines.len();
-        if self.lines.len() == len
-            && self.lines[..len - 1] == lines[..len - 1]
-            && self.lines[..len - 1]
-                .iter()
-                .any(|line| !line.trim().is_empty())
-        {
-            self.future.clear();
-            self.future_bytes = 0;
-            self.set_transcript(current, lines, separator);
-            return Some(0);
         }
         self.clear_caches();
         self.set_transcript(current, lines, separator);
@@ -758,8 +921,12 @@ pub(super) fn cluster(s: &str, end: usize) -> usize {
 mod extra_tests {
     use super::*;
 
+    fn numbered_from(prefix: &str, start: usize, n: usize) -> Vec<String> {
+        (start..start + n).map(|i| format!("{prefix}{i}")).collect()
+    }
+
     fn numbered(prefix: &str, n: usize) -> Vec<String> {
-        (0..n).map(|i| format!("{prefix}{i}")).collect()
+        numbered_from(prefix, 0, n)
     }
 
     #[test]
@@ -819,6 +986,91 @@ mod extra_tests {
         assert_eq!(scroll_shift(&old, &new), None);
     }
 
+    fn with_edges(
+        header: Option<&str>,
+        origin: usize,
+        moving: usize,
+        status: Option<&str>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(h) = header {
+            lines.push(h.to_owned());
+        }
+        lines.extend(numbered_from("L", origin, moving));
+        if let Some(s) = status {
+            lines.push(s.to_owned());
+        }
+        lines
+    }
+
+    fn framed(headers: &[&str], origin: usize, moving: usize, footers: &[&str]) -> Vec<String> {
+        let mut lines: Vec<String> = headers.iter().map(|s| s.to_string()).collect();
+        lines.extend(numbered_from("L", origin, moving));
+        lines.extend(footers.iter().map(|s| s.to_string()));
+        lines
+    }
+
+    #[test]
+    fn scroll_band_preserves_exact_shift() {
+        let old = numbered("l", 12);
+        let mut new = old[1..].to_vec();
+        new.push("n".to_owned());
+        assert_eq!(scroll_band(&old, &new), Some((1, 0, 12)));
+        assert_eq!(scroll_band(&new, &old), None);
+    }
+
+    #[test]
+    fn scroll_band_header_status_and_reverse() {
+        let old = with_edges(Some("HEADER"), 0, 24, Some("S0"));
+        let new = with_edges(Some("HEADER"), 1, 24, Some("S1"));
+        assert_eq!(scroll_band(&old, &new), Some((1, 1, 25)));
+        assert_eq!(scroll_band(&new, &old), None);
+        let header_only_old = with_edges(Some("HEADER"), 0, 25, None);
+        let header_only_new = with_edges(Some("HEADER"), 1, 25, None);
+        assert_eq!(
+            scroll_band(&header_only_old, &header_only_new),
+            Some((1, 1, 26))
+        );
+        let status_only_old = with_edges(None, 0, 25, Some("S0"));
+        let status_only_new = with_edges(None, 1, 25, Some("S1"));
+        assert_eq!(
+            scroll_band(&status_only_old, &status_only_new),
+            Some((1, 0, 25))
+        );
+    }
+
+    #[test]
+    fn scroll_band_rejects_repeated_and_unrelated() {
+        let old = with_edges(Some("HEADER"), 0, 24, Some("S0"));
+        let mut same = old.clone();
+        same[25] = "S1".to_owned();
+        assert_eq!(scroll_band(&old, &same), None);
+        let repeated = vec!["same".to_owned(); 26];
+        assert_eq!(scroll_band(&repeated, &repeated), None);
+        assert_eq!(
+            scroll_band(&old, &with_edges(Some("OTHER"), 1, 24, Some("S1"))),
+            None
+        );
+    }
+
+    #[test]
+    fn scroll_band_multi_edge_prefers_widest_unique_shift() {
+        let old = framed(&["H0", "H1", "H2"], 0, 20, &["F0", "F1", "F2"]);
+        let new = framed(&["H0", "H1", "H2"], 1, 20, &["G0", "G1", "G2"]);
+        assert_eq!(scroll_band(&old, &new), Some((1, 3, 23)));
+        assert_eq!(scroll_band(&new, &old), None);
+        let one_header = framed(&["H0"], 0, 20, &["F0", "F1", "F2"]);
+        let one_header_new = framed(&["H0"], 1, 20, &["G0", "G1", "G2"]);
+        assert_eq!(scroll_band(&one_header, &one_header_new), Some((1, 1, 21)));
+        let tail = numbered("L", 12);
+        let mut edited = tail.clone();
+        edited[8] = "X".into();
+        edited[9] = "Y".into();
+        edited[10] = "Z".into();
+        edited[11] = "W".into();
+        assert_eq!(scroll_band(&tail, &edited), None);
+    }
+
     #[test]
     fn cache_eviction_keeps_newest_rows_and_counts_bytes() {
         let mut p = Preview::new(Agent::Codex, "en", 24, 80);
@@ -858,6 +1110,56 @@ mod extra_tests {
         assert_eq!(p.future_bytes, 0);
     }
 
+    fn feed_rows(p: &mut Preview, lines: &[String]) {
+        let mut bytes = b"\x1b[H\x1b[2J".to_vec();
+        for (i, line) in lines.iter().enumerate() {
+            bytes.extend(format!("\x1b[{};1H{line}", i + 1).bytes());
+        }
+        p.parser.process(&bytes);
+    }
+
+    #[test]
+    fn header_status_record_caches_and_band_change_drops_stale() {
+        let mut p = Preview::new(Agent::Codex, "en", 32, 80);
+        let first = 27;
+        feed_rows(&mut p, &with_edges(Some("HEADER"), 0, 24, Some("S0")));
+        assert_eq!(p.record(first), None);
+        for k in 1..=10 {
+            feed_rows(
+                &mut p,
+                &with_edges(Some("HEADER"), k, 24, Some(&format!("S{k}"))),
+            );
+            assert_eq!(p.record(first), Some(1), "frame {k}");
+        }
+        assert_eq!(p.band, Some((1, 25)));
+        assert_eq!(p.history.len(), 10);
+        feed_rows(&mut p, &with_edges(Some("HEADER"), 9, 24, Some("S11")));
+        assert_eq!(p.record(first), Some(-1));
+        assert_eq!(p.history.len(), 9);
+        assert_eq!(p.future.len(), 1);
+
+        let mut p = Preview::new(Agent::Codex, "en", 32, 80);
+        feed_rows(&mut p, &numbered_from("L", 0, 26));
+        assert_eq!(p.record(first), None);
+        let mut frame = numbered_from("L", 1, 25);
+        frame.push("N0".to_owned());
+        feed_rows(&mut p, &frame);
+        assert_eq!(p.record(first), Some(1));
+        assert_eq!(p.band, Some((0, 26)));
+        frame = numbered_from("L", 2, 24);
+        frame.extend(["N0".to_owned(), "N1".to_owned()]);
+        feed_rows(&mut p, &frame);
+        assert_eq!(p.record(first), Some(1));
+        assert_eq!(p.history.len(), 2);
+        let mut frozen = vec![frame[0].clone()];
+        frozen.extend(numbered_from("L", 4, 22));
+        frozen.extend(["N0".to_owned(), "N1".to_owned(), "N2".to_owned()]);
+        feed_rows(&mut p, &frozen);
+        assert_eq!(p.record(first), Some(1));
+        assert_eq!(p.band, Some((1, 26)));
+        assert_eq!(p.history.len(), 1);
+    }
+
     #[test]
     fn last_row_edit_clears_future_and_keeps_history() {
         let mut p = Preview::new(Agent::Codex, "en", 24, 80);
@@ -871,6 +1173,90 @@ mod extra_tests {
         assert_eq!(p.history_bytes, 3);
         assert_eq!(p.future.len(), 0);
         assert_eq!(p.future_bytes, 0);
+    }
+
+    #[test]
+    fn trailing_edits_keep_history_and_are_not_shifts() {
+        for tail in 2..=4 {
+            let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+            let first = 11;
+            let lines = numbered("L", 10);
+            feed_rows(&mut p, &lines);
+            assert_eq!(p.record(first), None);
+            p.push_history(b"old".to_vec());
+            p.push_future_front(b"stale".to_vec());
+            let mut shifted = lines.clone();
+            for i in 0..tail {
+                shifted[10 - tail + i] = format!("X{i}");
+            }
+            assert_eq!(scroll_band(&lines, &shifted), None, "tail {tail}");
+            feed_rows(&mut p, &shifted);
+            assert_eq!(p.record(first), Some(0), "tail {tail}");
+            assert_eq!(p.history.len(), 1, "tail {tail}");
+            assert_eq!(p.future.len(), 0, "tail {tail}");
+        }
+    }
+
+    #[test]
+    fn weak_trailing_prefix_drops_history() {
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        let mut lines = numbered("L", 5);
+        feed_rows(&mut p, &lines);
+        assert_eq!(p.record(6), None);
+        p.push_history(b"old".to_vec());
+        lines[2] = "X".into();
+        lines[3] = "Y".into();
+        lines[4] = "Z".into();
+        feed_rows(&mut p, &lines);
+        assert_eq!(p.record(6), None);
+        assert_eq!(p.history.len(), 0);
+    }
+
+    #[test]
+    fn multi_edge_record_keeps_history_and_proven_footer_future() {
+        let mut p = Preview::new(Agent::Codex, "en", 32, 80);
+        let first = 27;
+        let headers = ["H0", "H1", "H2"];
+        feed_rows(&mut p, &framed(&headers, 0, 20, &["F0", "F1", "F2"]));
+        assert_eq!(p.record(first), None);
+        for k in 1..=5 {
+            let fa = format!("Fa{k}");
+            let fb = format!("Fb{k}");
+            let fc = format!("Fc{k}");
+            feed_rows(&mut p, &framed(&headers, k, 20, &[&fa, &fb, &fc]));
+            assert_eq!(p.record(first), Some(1), "frame {k}");
+        }
+        assert_eq!(p.band, Some((3, 23)));
+        assert_eq!(p.history.len(), 5);
+        feed_rows(&mut p, &framed(&headers, 4, 20, &["Ra", "Rb", "Rc"]));
+        assert_eq!(p.record(first), Some(-1));
+        assert_eq!(p.history.len(), 4);
+        assert_eq!(p.future.len(), 1);
+        feed_rows(&mut p, &framed(&headers, 4, 20, &["X", "Y", "Z"]));
+        assert_eq!(p.record(first), Some(0));
+        assert_eq!(p.history.len(), 4);
+        assert_eq!(p.future.len(), 1);
+    }
+
+    #[test]
+    fn sensitive_or_unrelated_record_drops_history() {
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        let mut lines = numbered("L", 10);
+        feed_rows(&mut p, &lines);
+        assert_eq!(p.record(11), None);
+        p.push_history(b"old".to_vec());
+        lines[4] = "password:".into();
+        feed_rows(&mut p, &lines);
+        assert_eq!(p.record(11), None);
+        assert_eq!(p.history.len(), 0);
+
+        let mut p = Preview::new(Agent::Codex, "en", 24, 80);
+        feed_rows(&mut p, &numbered("L", 10));
+        assert_eq!(p.record(11), None);
+        p.push_history(b"old".to_vec());
+        feed_rows(&mut p, &numbered("L", 12));
+        assert_eq!(p.record(13), None);
+        assert_eq!(p.history.len(), 0);
     }
 
     #[test]

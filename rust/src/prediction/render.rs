@@ -166,6 +166,7 @@ impl Preview {
             match (btn, press) {
                 (0, true) => {
                     self.scroll = 0;
+                    self.outstanding = 0;
                     self.nudge = None;
                     self.click = Some((y, x));
                     changed = true;
@@ -202,8 +203,7 @@ impl Preview {
             let min = -(self.future.len() as i32);
             if up {
                 if self.scroll < max {
-                    self.nudge = None;
-                    self.scroll += 1;
+                    self.step_scroll(1);
                     return;
                 }
                 if self.scroll > 0 || self.painted_scroll.is_some() {
@@ -212,8 +212,7 @@ impl Preview {
                 }
             } else {
                 if self.scroll > min {
-                    self.nudge = None;
-                    self.scroll -= 1;
+                    self.step_scroll(-1);
                     return;
                 }
                 if self.scroll < 0 || self.painted_scroll.is_some() {
@@ -221,9 +220,32 @@ impl Preview {
                     return;
                 }
             }
+            self.last_nudge = Some(super::NudgeReason::Cache);
+        } else {
+            self.last_nudge = Some(if row >= end {
+                super::NudgeReason::Outside
+            } else {
+                super::NudgeReason::Layout
+            });
         }
         self.scroll = 0;
+        self.outstanding = 0;
         self.nudge = Some(up);
+    }
+
+    fn step_scroll(&mut self, delta: i32) {
+        let prev = self.scroll;
+        if prev != 0 && (delta > 0) != (prev > 0) {
+            let extreme = prev.clamp(-(self.future.len() as i32), self.history.len() as i32);
+            if self.outstanding == 0
+                || ((extreme > 0) == (self.outstanding > 0)
+                    && extreme.unsigned_abs() > self.outstanding.unsigned_abs())
+            {
+                self.outstanding = extreme;
+            }
+        }
+        self.nudge = None;
+        self.scroll += delta;
     }
 
     pub(super) fn paint_row(paint: &mut Vec<u8>, row: u16, bytes: &[u8]) {
@@ -420,17 +442,23 @@ impl Preview {
     }
 
     fn scrolled_row(&self, scroll: i32, i: usize) -> Option<&[u8]> {
+        let (start, end) = self.moving_band();
+        if i < start || i >= end {
+            return self.transcript.get(i).map(Vec::as_slice);
+        }
         let h = self.history.len() as isize;
-        let t = self.transcript.len() as isize;
+        let t = (end - start) as isize;
         let f = self.future.len() as isize;
-        let idx = h - scroll as isize + i as isize;
+        let idx = h - scroll as isize + (i - start) as isize;
         if idx < 0 || idx >= h + t + f {
             return None;
         }
         if idx < h {
             self.history.get(idx as usize).map(Vec::as_slice)
         } else if idx < h + t {
-            self.transcript.get((idx - h) as usize).map(Vec::as_slice)
+            self.transcript
+                .get(start + (idx - h) as usize)
+                .map(Vec::as_slice)
         } else {
             self.future.get((idx - h - t) as usize).map(Vec::as_slice)
         }

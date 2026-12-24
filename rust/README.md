@@ -39,9 +39,10 @@ Use OpenSSH and Herdr App with Core 0.1.23.
 time, including other viewers of that terminal through this local relay.
 
 **닫을 때까지 허용** applies to one active terminal attachment. Detaching the
-tab or restarting the relay ends the grant, even when the remote terminal
-survives. Reopening the same terminal requires another grant. A network
-recovery that preserves the same attachment keeps the grant. If this choice
+tab ends the grant, even when the remote terminal survives. Reopening the
+same terminal requires another grant. If the SSH connection drops, the grant
+continues only when Herdr resumes the same terminal and the same agent process
+within 120 seconds. If this choice
 is missing, check that the active relay is up to date and the agent is
 attached. To change duration, revoke the existing grant first.
 
@@ -86,7 +87,7 @@ one. Stopping leaves both files in place. For a recent stall, check the
 current file first, then the previous file if the time range crosses a rotation.
 
 Each row covers about one second of activity. Older builds write fields 1–8.
-Development builds append fields 9–12. Divide stored durations by 1,000,000
+Fields 9–12 were added in v0.2.4 and 13–22 in v0.2.5. Divide stored durations by 1,000,000
 to read them in ms.
 
 1. Unix time in seconds
@@ -101,6 +102,18 @@ to read them in ms.
 10. Longest time in ns from local input readiness to an SSH write attempt
 11. Longest time the queue toward SSH stayed nonempty in ns
 12. Stall indicator (1 or 0)
+13. Input frames sent to a recognized agent with previews off
+14. Input frames sent to a recognized agent with previews on
+15. Input frames that showed a text preview
+16. Wheel frames that scrolled cached rows
+17. Wheel frames that showed a scroll marker instead
+18. Input frames that couldn't be previewed
+19. Field 17 count where the pointer was outside the cached area
+20. Field 17 count where the screen layout wasn't recognized
+21. Field 17 count where no cached rows were available
+22. Input frames sent to terminals without a recognized agent, such as a shell
+
+Frame counts cover typing, pastes and mouse events. They never include content.
 
 To investigate a stall, start with the rows from 30 seconds before it through
 10 seconds after it. Look for a 1 in field 12. The relay flags a processing

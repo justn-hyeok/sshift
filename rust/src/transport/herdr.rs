@@ -53,6 +53,15 @@ fn input_ready(revents: i16) -> bool {
     revents & libc::POLLIN != 0
 }
 
+fn local_quiet(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, 0) == 0 }
+}
+
 fn busy_duration(
     iter_start: Instant,
     poll_start: Instant,
@@ -169,12 +178,21 @@ fn relay(
     let mut buf = [Vec::new(), Vec::new()];
     let mut incoming_off = 0;
     let mut eof = false;
+    let mut local_open = true;
     let mut bytes = [0u8; 65536];
     let mut idle_since: Option<Instant> = None;
     loop {
         if eof && !link.pending() && link.local.is_empty() {
             link.flush_snapshots();
             if link.local.is_empty() {
+                if local_open
+                    && incoming_off >= buf[1].len()
+                    && buf[0].is_empty()
+                    && link.complete()
+                    && local_quiet(local_in)
+                {
+                    link.park_grants();
+                }
                 return Ok(true);
             }
         }
@@ -218,6 +236,9 @@ fn relay(
         }
         if polled != 0 || idle_since.is_none() {
             idle_since = Some(poll_end);
+        }
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            local_open = false;
         }
         let ready_at = input_ready(fds[0].revents).then_some(poll_end);
         if !link.local.is_empty() {
@@ -269,6 +290,7 @@ fn relay(
             }
             let parse_end = Instant::now();
             speed.parse(parse_end, parse_end.saturating_duration_since(parse_start));
+            speed.frames(parse_end, link.take_frames(), link.take_passed());
             speed.queues(parse_end, link.local.len(), link.remote.len());
             if !link.local.is_empty() {
                 flush(local_out, &mut link.local)?;

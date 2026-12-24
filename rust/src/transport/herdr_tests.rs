@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1199,4 +1200,523 @@ fn preview_resumes_after_pending_and_safe_prompt() {
     link.local.clear();
     link.frame(false, 2, DATA, b"z");
     assert_eq!(link.local.back(), Some(&b'z'));
+}
+
+fn attach_terminal(
+    link: &mut Link,
+    dir: Option<&std::path::Path>,
+    terminal: &serde_json::Value,
+    resumed: bool,
+    req: u64,
+    ch: u32,
+) {
+    if let Some(dir) = dir {
+        link.base = Some(dir.to_path_buf());
+    }
+    let params = if resumed {
+        serde_json::json!({"rows": 10, "cols": 80, "resumed": true})
+    } else {
+        serde_json::json!({"rows": 10, "cols": 80})
+    };
+    let req_msg = serde_json::json!({
+        "method": "terminal.attach",
+        "id": req,
+        "params": params
+    });
+    link.frame(false, 0, DATA, req_msg.to_string().as_bytes());
+    let reply = serde_json::json!({"id": req, "result": {"channel": ch, "terminal": terminal}});
+    link.frame(true, 0, DATA, reply.to_string().as_bytes());
+    link.local.clear();
+    link.remote.clear();
+}
+
+fn identity_terminal(fg_pid: u64) -> serde_json::Value {
+    serde_json::json!({
+        "address": "t2",
+        "created_ms": 123,
+        "pid": 100,
+        "status": null,
+        "argv": ["/bin/zsh"],
+        "foreground": {"name": "codex", "pid": fg_pid}
+    })
+}
+
+fn attach_identity(link: &mut Link, fg_pid: u64) -> TestGrant {
+    let dir = std::env::temp_dir().join(format!(
+        "sshift-test-{}-{}-{}",
+        std::process::id(),
+        ATTACH_SEQ.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("t2-123.preview"), b"").unwrap();
+    attach_terminal(link, Some(&dir), &identity_terminal(fg_pid), false, 1, 2);
+    TestGrant(dir)
+}
+
+#[test]
+fn foreground_name_wins_over_status_and_shell_argv() {
+    let mut link = Link::default();
+    attach_terminal(&mut link, None, &identity_terminal(432), false, 1, 2);
+    assert_eq!(link.views[&2].agent, Agent::Codex);
+}
+
+#[test]
+fn unsupported_foreground_denies_even_with_status_app() {
+    let mut link = Link::default();
+    attach_terminal(
+        &mut link,
+        None,
+        &serde_json::json!({
+            "address": "t2",
+            "created_ms": 123,
+            "status": {"app": "claude-code"},
+            "argv": ["claude"],
+            "foreground": {"name": "zsh", "pid": 9}
+        }),
+        false,
+        1,
+        2,
+    );
+    assert!(!link.views.contains_key(&2));
+}
+
+#[test]
+fn malformed_and_unknown_foreground_fail_closed() {
+    let mut link = Link::default();
+    for foreground in [
+        serde_json::json!("codex"),
+        serde_json::json!({"name": 1, "pid": 432}),
+        serde_json::json!(["codex"]),
+        serde_json::json!({"name": "unknown", "pid": 432}),
+    ] {
+        attach_terminal(
+            &mut link,
+            None,
+            &serde_json::json!({
+                "address": "t2",
+                "created_ms": 123,
+                "status": {"app": "claude-code"},
+                "argv": ["/opt/homebrew/bin/codex"],
+                "foreground": foreground
+            }),
+            false,
+            1,
+            2,
+        );
+        assert!(link.views.is_empty(), "{foreground}");
+        link.requests.clear();
+    }
+}
+
+#[test]
+fn empty_foreground_name_fails_closed() {
+    let mut link = Link::default();
+    attach_terminal(
+        &mut link,
+        None,
+        &serde_json::json!({
+            "address": "t2",
+            "created_ms": 123,
+            "status": {"app": "claude-code"},
+            "foreground": {"name": "", "pid": 432}
+        }),
+        false,
+        1,
+        2,
+    );
+    assert!(!link.views.contains_key(&2));
+}
+
+fn grant_until(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    let (id, tab) = open_tab(dir, "t2-123.preview");
+    std::fs::write(&tab, b"").unwrap();
+    (id, tab)
+}
+
+fn reattach_identity(dir: &std::path::Path, fg_pid: u64) -> Link {
+    let mut link = Link::new(Some(dir.to_path_buf()));
+    attach_terminal(&mut link, Some(dir), &identity_terminal(fg_pid), true, 1, 2);
+    link
+}
+
+#[test]
+fn until_resume_keeps_id_after_clean_remote_eof() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, tab) = grant_until(&grant.0);
+    let resume = grant.0.join("t2-123.preview.resume");
+    assert!(!resume.exists());
+    link.park_grants();
+    assert!(resume.exists());
+    drop(link);
+    assert!(tab.exists());
+    let mut link = reattach_identity(&grant.0, 432);
+    let (new_id, _) = open_tab(&grant.0, "t2-123.preview");
+    assert_eq!(new_id, id);
+    assert!(!resume.exists());
+    assert!(tab.exists());
+    link.frame(false, 2, DATA, b"a");
+    assert!(
+        link.local.is_empty(),
+        "fresh preview painted before a safe screen"
+    );
+    assert!(link.views[&2].enabled);
+}
+
+#[test]
+fn until_resume_rejects_changed_pid() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, old_tab) = grant_until(&grant.0);
+    link.park_grants();
+    drop(link);
+    let mut link = reattach_identity(&grant.0, 433);
+    let (new_id, new_tab) = open_tab(&grant.0, "t2-123.preview");
+    assert_ne!(new_id, id);
+    assert!(!old_tab.exists());
+    assert!(!grant.0.join("t2-123.preview.resume").exists());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.views[&2].enabled);
+    assert!(link.local.is_empty());
+    std::fs::write(&new_tab, b"").unwrap();
+    link.frame(true, 2, DATA, b"");
+    assert!(link.views[&2].enabled);
+}
+
+#[test]
+fn until_resume_requires_resumed_attach() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, old_tab) = grant_until(&grant.0);
+    link.park_grants();
+    drop(link);
+    let mut link = Link::new(Some(grant.0.to_path_buf()));
+    attach_terminal(
+        &mut link,
+        Some(&grant.0),
+        &identity_terminal(432),
+        false,
+        1,
+        2,
+    );
+    let (new_id, new_tab) = open_tab(&grant.0, "t2-123.preview");
+    assert_ne!(new_id, id);
+    assert!(!old_tab.exists());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.views[&2].enabled);
+    assert!(link.local.is_empty());
+    std::fs::write(&new_tab, b"").unwrap();
+    link.frame(true, 2, DATA, b"");
+    assert!(link.views[&2].enabled);
+}
+
+#[test]
+fn until_resume_requires_terminal_pid() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, old_tab) = grant_until(&grant.0);
+    link.park_grants();
+    drop(link);
+    let mut terminal = identity_terminal(432);
+    terminal.as_object_mut().unwrap().remove("pid");
+    let mut link = Link::new(Some(grant.0.to_path_buf()));
+    attach_terminal(&mut link, Some(&grant.0), &terminal, true, 1, 2);
+    let (new_id, new_tab) = open_tab(&grant.0, "t2-123.preview");
+    assert_ne!(new_id, id);
+    assert!(!old_tab.exists());
+    assert!(!grant.0.join("t2-123.preview.resume").exists());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.views[&2].enabled);
+    assert!(link.local.is_empty());
+    std::fs::write(&new_tab, b"").unwrap();
+    link.frame(true, 2, DATA, b"");
+    assert!(link.views[&2].enabled);
+}
+
+#[test]
+fn until_resume_rejects_revoked_tab() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, tab) = grant_until(&grant.0);
+    link.park_grants();
+    std::fs::remove_file(&tab).unwrap();
+    drop(link);
+    let mut link = reattach_identity(&grant.0, 432);
+    let (new_id, _) = open_tab(&grant.0, "t2-123.preview");
+    assert_ne!(new_id, id);
+    assert!(!grant.0.join("t2-123.preview.resume").exists());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.views[&2].enabled);
+    assert!(link.local.is_empty());
+}
+
+#[test]
+fn until_resume_stays_off_after_close() {
+    let stem = "t2-123.preview";
+    for incoming in [true, false] {
+        let mut link = Link::default();
+        let grant = attach_identity(&mut link, 432);
+        let (id, tab) = grant_until(&grant.0);
+        let resume = grant.0.join(format!("{stem}.resume"));
+        let open = grant.0.join(format!("{stem}.open"));
+        link.frame(incoming, 2, CLOSE, b"");
+        assert!(!resume.exists(), "incoming={incoming}");
+        assert!(!open.exists(), "incoming={incoming}");
+        assert!(!tab.exists(), "incoming={incoming}");
+        attach_terminal(
+            &mut link,
+            Some(&grant.0),
+            &identity_terminal(432),
+            false,
+            1,
+            2,
+        );
+        let (new_id, new_tab) = open_tab(&grant.0, stem);
+        assert_ne!(new_id, id);
+        std::fs::write(&new_tab, b"").unwrap();
+        link.frame(true, 2, DATA, b"");
+        assert!(link.views[&2].enabled);
+    }
+}
+
+#[test]
+fn until_resume_rejects_expired_sidecar() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    let (id, _) = grant_until(&grant.0);
+    link.park_grants();
+    let resume = grant.0.join("t2-123.preview.resume");
+    let body = std::fs::read_to_string(&resume).unwrap();
+    let mut parts: Vec<&str> = body.split_whitespace().collect();
+    assert_eq!(parts.len(), 5);
+    parts[4] = "1";
+    std::fs::write(&resume, format!("{}\n", parts.join(" "))).unwrap();
+    std::fs::set_permissions(&resume, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(link);
+    let mut link = reattach_identity(&grant.0, 432);
+    let (new_id, _) = open_tab(&grant.0, "t2-123.preview");
+    assert_ne!(new_id, id);
+    assert!(!resume.exists());
+    ready_preview(&mut link);
+    link.frame(false, 2, DATA, b"Q");
+    assert!(!link.views[&2].enabled);
+    assert!(link.local.is_empty());
+}
+
+#[test]
+fn until_resume_requires_an_active_tab_grant() {
+    let mut link = Link::default();
+    let grant = attach_identity(&mut link, 432);
+    ready_preview(&mut link);
+    link.park_grants();
+    assert!(!grant.0.join("t2-123.preview.resume").exists());
+}
+
+const WHEEL_UP: &[u8] = b"\x1b[<64;1;1M";
+const WHEEL_DOWN: &[u8] = b"\x1b[<65;1;1M";
+
+fn prime_codex_history(link: &mut Link) -> Vec<u8> {
+    let transcript = |a: &str, b: &str| {
+        format!(
+            "\x1b[?2026h\x1b[2J\x1b[1;1H{a}\x1b[2;1H{b}\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+        )
+    };
+    let view = link.views.get_mut(&2).unwrap();
+    view.agent = Agent::Codex;
+    view.preview = None;
+    view.resize();
+    for (a, b) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")] {
+        link.frame(true, 2, DATA, transcript(a, b).as_bytes());
+    }
+    let history = test_terminal_data(&link.local);
+    link.local.clear();
+    link.remote.clear();
+    history
+}
+
+fn wheel_vt(history: &[u8], local: &Queue) -> (String, (u16, u16)) {
+    let mut parser = vt100::Parser::new(10, 80, 0);
+    parser.process(history);
+    parser.process(&test_terminal_data(local));
+    (
+        parser.screen().contents(),
+        parser.screen().cursor_position(),
+    )
+}
+
+fn expected_wheels(n: usize) -> Queue {
+    let mut expected = Queue::new();
+    for _ in 0..n {
+        send(&mut expected, 2, DATA, WHEEL_UP);
+    }
+    expected
+}
+
+#[test]
+fn warm_identical_wheel_burst_paints_final_offset_once() {
+    let mut sequential = Link::default();
+    let _g1 = attach(&mut sequential);
+    let history = prime_codex_history(&mut sequential);
+    for _ in 0..3 {
+        sequential.frame(false, 2, DATA, WHEEL_UP);
+    }
+    let sequential_vt = wheel_vt(&history, &sequential.local);
+    let sequential_counts = sequential.take_frames();
+    let sequential_extra = sequential.views[&2].extra;
+    let sequential_local = test_terminal_data(&sequential.local);
+    assert_eq!(sequential.remote, expected_wheels(3));
+    assert_eq!(sequential_vt.0.lines().next().unwrap().trim(), "A");
+    assert_eq!(sequential_vt.0.lines().nth(1).unwrap().trim(), "B");
+
+    let mut burst = Link::default();
+    let _g2 = attach(&mut burst);
+    assert_eq!(prime_codex_history(&mut burst), history);
+    burst.framed[0] = true;
+    let mut buf = Vec::new();
+    for _ in 0..3 {
+        buf.extend(frame_bytes(2, DATA, WHEEL_UP));
+    }
+    buf.extend(frame_bytes(7, DATA, b"other"));
+    burst.parse(false, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(wheel_vt(&history, &burst.local), sequential_vt);
+    assert!(test_terminal_data(&burst.local).len() < sequential_local.len());
+    assert!(burst.views[&2].extra < sequential_extra);
+    assert_eq!(burst.take_frames(), sequential_counts);
+    let mut expected_remote = expected_wheels(3);
+    send(&mut expected_remote, 7, DATA, b"other");
+    assert_eq!(burst.remote, expected_remote);
+
+    let painted = test_terminal_data(&burst.local).len() as u32;
+    assert_eq!(burst.views[&2].extra, painted as u64);
+    burst.frame(false, 2, CREDIT, &painted.to_le_bytes());
+    assert_eq!(burst.views[&2].extra, 0);
+    assert_eq!(burst.remote, expected_remote);
+
+    let mut split = Link::default();
+    let _g3 = attach(&mut split);
+    prime_codex_history(&mut split);
+    split.framed[0] = true;
+    let mut one = Link::default();
+    let _g4 = attach(&mut one);
+    prime_codex_history(&mut one);
+    one.frame(false, 2, DATA, WHEEL_UP);
+    let mut partial = frame_bytes(2, DATA, WHEEL_UP);
+    partial.extend(&frame_bytes(2, DATA, WHEEL_UP)[..5]);
+    split.parse(false, &mut partial).unwrap();
+    assert_eq!(&partial, &frame_bytes(2, DATA, WHEEL_UP)[..5]);
+    assert_eq!(
+        test_terminal_data(&split.local),
+        test_terminal_data(&one.local)
+    );
+    assert_eq!(split.remote, expected_wheels(1));
+
+    let mut paced = Link::default();
+    let _g5 = attach(&mut paced);
+    prime_codex_history(&mut paced);
+    paced.framed[0] = true;
+    for _ in 0..3 {
+        paced
+            .parse(false, &mut frame_bytes(2, DATA, WHEEL_UP))
+            .unwrap();
+    }
+    assert_eq!(wheel_vt(&history, &paced.local), sequential_vt);
+    assert_eq!(test_terminal_data(&paced.local), sequential_local);
+    assert_eq!(paced.remote, expected_wheels(3));
+
+    let mut reversed = Link::default();
+    let _g6 = attach(&mut reversed);
+    prime_codex_history(&mut reversed);
+    reversed.frame(false, 2, DATA, WHEEL_UP);
+    reversed.frame(false, 2, DATA, WHEEL_DOWN);
+    let mut parsed = Link::default();
+    let _g7 = attach(&mut parsed);
+    prime_codex_history(&mut parsed);
+    parsed.framed[0] = true;
+    let mut mix = frame_bytes(2, DATA, WHEEL_UP);
+    mix.extend(frame_bytes(2, DATA, WHEEL_DOWN));
+    parsed.parse(false, &mut mix).unwrap();
+    assert_eq!(
+        wheel_vt(&history, &parsed.local),
+        wheel_vt(&history, &reversed.local)
+    );
+    let mut expected_rev = Queue::new();
+    send(&mut expected_rev, 2, DATA, WHEEL_UP);
+    send(&mut expected_rev, 2, DATA, WHEEL_DOWN);
+    assert_eq!(parsed.remote, expected_rev);
+    assert_eq!(reversed.remote, expected_rev);
+}
+
+#[test]
+fn warm_wheel_burst_preserves_denied_backpressure_and_pending() {
+    let mut denied = Link::default();
+    let grant = attach(&mut denied);
+    prime_codex_history(&mut denied);
+    std::fs::remove_file(denied.views[&2].permit.as_ref().unwrap()).unwrap();
+    denied.framed[0] = true;
+    let mut buf = Vec::new();
+    for _ in 0..3 {
+        buf.extend(frame_bytes(2, DATA, WHEEL_UP));
+    }
+    denied.parse(false, &mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert!(denied.local.is_empty());
+    assert!(!denied.views[&2].enabled);
+    assert_eq!(denied.remote, expected_wheels(3));
+    assert_eq!(denied.take_frames(), [3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    drop(grant);
+
+    let mut backed = Link::default();
+    let _g = attach(&mut backed);
+    prime_codex_history(&mut backed);
+    backed.local.extend(vec![0; LOCAL_LIMIT]);
+    backed.framed[0] = true;
+    let mut buf = Vec::new();
+    for _ in 0..3 {
+        buf.extend(frame_bytes(2, DATA, WHEEL_UP));
+    }
+    backed.parse(false, &mut buf).unwrap();
+    assert_eq!(backed.local.len(), LOCAL_LIMIT);
+    assert_eq!(backed.remote, expected_wheels(3));
+    assert_eq!(backed.views[&2].extra, 0);
+
+    let mut pending = Link::default();
+    let _gp = attach(&mut pending);
+    prime_codex_history(&mut pending);
+    pending.frame(false, 2, DATA, b"a");
+    let after_edit = test_terminal_data(&pending.local);
+    assert!(!after_edit.is_empty());
+    let _ = pending.take_frames();
+    pending.local.clear();
+    pending.remote.clear();
+    pending.framed[0] = true;
+    let mut buf = Vec::new();
+    for _ in 0..3 {
+        buf.extend(frame_bytes(2, DATA, WHEEL_UP));
+    }
+    pending.parse(false, &mut buf).unwrap();
+    assert_eq!(pending.remote, expected_wheels(3));
+    assert_eq!(pending.take_frames()[1], 3);
+}
+
+#[test]
+fn input_to_an_unrecognized_terminal_is_counted_and_forwarded() {
+    let mut link = Link::default();
+    link.frame(false, 9, DATA, b"a");
+    link.frame(false, 9, RESIZE, &[80, 0, 24, 0]);
+    link.frame(true, 9, DATA, b"a");
+    let mut expected = Queue::new();
+    send(&mut expected, 9, DATA, b"a");
+    send(&mut expected, 9, RESIZE, &[80, 0, 24, 0]);
+    assert_eq!(link.remote, expected);
+    assert_eq!(link.take_passed(), 1);
+    assert_eq!(link.take_frames(), [0; 9]);
 }

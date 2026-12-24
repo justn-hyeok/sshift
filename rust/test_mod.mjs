@@ -82,15 +82,15 @@ function makeBackend({ machines = [], terminals = [], enabled = new Set() } = {}
       if (state.gateGet) await state.gateGet(address);
       const term = state.terminals.find(t => t.address === address);
       if (!term) return { code: 1 };
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          address: term.address,
-          state: term.state,
-          created_ms: term.created_ms,
-          status: { app: term.app },
-        }),
+      const terminal = {
+        address: term.address,
+        state: term.state,
+        created_ms: term.created_ms,
+        status: "status" in term ? term.status : { app: term.app },
       };
+      if ("argv" in term) terminal.argv = term.argv;
+      if ("foreground" in term) terminal.foreground = term.foreground;
+      return { code: 0, stdout: JSON.stringify(terminal) };
     }
     return { code: 1 };
   };
@@ -521,4 +521,130 @@ for (const mutate of [
   await controller.grantTab({ ...appItem, app: "codex" }, cx); await settle();
   assert.equal(touchCount(mark), 0);
   assert.equal(backend.state.enabled.size, 0);
+}
+
+{
+  const backend = makeBackend({
+    machines: [{ name: "sm", via: true, target: VIA + "home" }],
+    terminals: [
+      { address: "sm/t1", state: "live", created_ms: 111, app: "codex",
+        status: null, argv: ["/bin/zsh", "-l"], foreground: { name: "codex", pid: 432 } },
+      { address: "sm/t2", state: "live", created_ms: 222, app: "claude-code",
+        status: { app: "claude-code" }, foreground: { name: "zsh", pid: 7 } },
+      { address: "sm/t3", state: "live", created_ms: 333, app: "claude", status: { app: "claude" } },
+      { address: "sm/t4", state: "live", created_ms: 444, app: "agy",
+        status: null, argv: ["/usr/local/bin/agy", "--x"] },
+      { address: "sm/t5", state: "live", created_ms: 555, app: "codex",
+        status: null, argv: ["/bin/zsh"], foreground: { name: "", pid: 9 } },
+      { address: "sm/t6", state: "live", created_ms: 666, app: "codex",
+        status: { app: "codex" }, foreground: "codex" },
+      { address: "sm/t7", state: "live", created_ms: 777, app: "codex",
+        status: { app: "codex" }, foreground: { name: "codex", pid: "432" } },
+      { address: "sm/t8", state: "live", created_ms: 888, app: "codex",
+        status: { app: "codex" }, foreground: { name: "claude-code", pid: 12 } },
+      { address: "sm/t9", state: "live", created_ms: 999, app: "claude",
+        status: { app: "claude" }, argv: ["/bin/zsh"], foreground: { name: "", pid: 10 } },
+      { address: "sm/t10", state: "live", created_ms: 1010, app: "codex",
+        status: { app: "codex" }, foreground: { name: "vim", pid: 13 } },
+    ],
+  });
+  const { controller, cx, settle } = loadSettings({ hcImpl: backend.hcImpl, execImpl: backend.execImpl });
+  controller.update(cx);
+  await settle();
+  assert.deepEqual(Array.from(controller.hosts, h => h.id), ["t1", "t3", "t4", "t8"]);
+  const t1 = controller.hosts.find(h => h.id === "t1");
+  assert.equal(t1.app, "codex");
+  assert.equal(t1.supported, true);
+  assert.equal(t1.foregroundPid, 432);
+  assert.equal(controller.hosts.find(h => h.id === "t4").app, "agy");
+  assert.equal(controller.hosts.find(h => h.id === "t8").app, "claude-code");
+  assert.equal(controller.hosts.find(h => h.id === "t9"), undefined);
+}
+
+{
+  const base = folder("home");
+  const backend = makeBackend({
+    machines: [{ name: "sm", via: true, target: VIA + "home" }],
+    terminals: [
+      { address: "sm/t1", state: "live", created_ms: 111, app: "codex",
+        status: null, argv: ["/bin/zsh"], foreground: { name: "codex", pid: 432 } },
+    ],
+  });
+  const { controller, cx, settle, execCalls } = loadSettings({ hcImpl: backend.hcImpl, execImpl: backend.execImpl });
+  controller.update(cx);
+  await settle();
+  assert.equal(controller.hosts[0].foregroundPid, 432);
+  controller.bulkGrant(cx);
+  await settle();
+  assert.ok(execCalls.some(c => c[0] === "/usr/bin/touch" && c[1] === base + "/t1-111.preview"));
+  assert.ok(controller.message.includes("15분 허용 1개 완료"));
+  backend.state.terminals[0].foreground = { name: "codex", pid: 433 };
+  const mark = execCalls.length;
+  controller.bulkGrant(cx);
+  await settle();
+  assert.equal(execCalls.slice(mark).filter(c => c[0] === "/usr/bin/touch").length, 0);
+  assert.ok(controller.message.includes("15분 허용 0개 완료"));
+  assert.ok(controller.message.includes("실패 1개"));
+}
+
+{
+  const backend = makeBackend({
+    machines: [{ name: "sm", via: true, target: VIA + "home" }],
+    terminals: [
+      { address: "sm/t1", state: "live", created_ms: 111, app: "codex",
+        status: null, argv: ["/bin/zsh"], foreground: { name: "codex", pid: 432 } },
+    ],
+  });
+  const P = folder("home") + "/t1-111.preview", OPEN = P + ".open";
+  const A1 = "0123456789abcdef0123456789abcdef";
+  const execImpl = async (cmd, args) => {
+    const path = args[args.length - 1], fmt = args[args.length - 2] || "";
+    if (cmd === "/usr/bin/stat" && path === OPEN) {
+      return { code: 0, stdout: (fmt.includes("%Fm") ? "1700000000 " : "") + "32 Regular File" };
+    }
+    if (cmd === "/bin/cat" && path === OPEN) return { code: 0, stdout: A1 };
+    return backend.execImpl(cmd, args);
+  };
+  const { controller, cx, settle, execCalls } = loadSettings({ hcImpl: backend.hcImpl, execImpl });
+  controller.update(cx);
+  await settle();
+  const item = controller.hosts[0];
+  assert.equal(item.foregroundPid, 432);
+  backend.state.terminals[0].foreground = { name: "codex", pid: 433 };
+  const mark = execCalls.length;
+  await controller.grantTab(item, cx);
+  await settle();
+  assert.equal(execCalls.slice(mark).filter(c => c[0] === "/usr/bin/touch").length, 0);
+  assert.ok(controller.message.includes("포그라운드 프로세스"));
+}
+
+{
+  const base = folder("home");
+  const backend = makeBackend({
+    machines: [{ name: "sm", via: true, target: VIA + "home" }],
+    terminals: [
+      { address: "sm/t1", state: "live", created_ms: 111, app: "codex",
+        status: { app: "codex" }, foreground: { name: "vim", pid: 55 } },
+      { address: "sm/t2", state: "live", created_ms: 222, app: "codex",
+        status: { app: "codex" }, foreground: { name: "codex", pid: 56 } },
+      { address: "sm/t3", state: "live", created_ms: 333, app: "codex",
+        status: { app: "codex" }, foreground: { name: 123, pid: 57 } },
+    ],
+    enabled: new Set([base + "/t1-111.preview", base + "/t3-333.preview"]),
+  });
+  const { controller, cx, settle, execCalls } = loadSettings({ hcImpl: backend.hcImpl, execImpl: backend.execImpl });
+  controller.update(cx);
+  await settle();
+  assert.deepEqual(Array.from(controller.hosts, h => h.id), ["t1", "t2", "t3"]);
+  assert.equal(controller.hosts.find(h => h.id === "t1").supported, false);
+  assert.equal(controller.hosts.find(h => h.id === "t3").supported, false);
+  controller.toggle(controller.hosts.find(h => h.id === "t1"), cx);
+  controller.toggle(controller.hosts.find(h => h.id === "t3"), cx);
+  await settle();
+  assert.equal(backend.state.enabled.has(base + "/t1-111.preview"), false);
+  assert.equal(backend.state.enabled.has(base + "/t3-333.preview"), false);
+  const mark = execCalls.length;
+  controller.toggle({ host: "home", id: "t1", createdMs: 111, app: "vim", enabled: false }, cx);
+  await settle();
+  assert.equal(execCalls.slice(mark).filter(c => c[0] === "/usr/bin/touch").length, 0);
 }

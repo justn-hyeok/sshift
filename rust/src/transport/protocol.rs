@@ -32,6 +32,19 @@ fn send(out: &mut Queue, ch: u32, kind: u8, data: &[u8]) {
     out.extend(data);
 }
 
+fn identical_complete_next(rest: &[u8], ch: u32, data: &[u8]) -> bool {
+    let rest = rest.get(..STREAM).unwrap_or(rest);
+    if rest.len() < 9 {
+        return false;
+    }
+    let n = u32::from_le_bytes(rest[5..9].try_into().unwrap()) as usize;
+    n <= STREAM
+        && rest.len() >= 9 + n
+        && u32::from_le_bytes(rest[..4].try_into().unwrap()) == ch
+        && rest[4] == DATA
+        && &rest[9..9 + n] == data
+}
+
 fn local_writes<'a>(raw: &'a mut Option<Raw>, local: &'a mut Queue) -> &'a mut Queue {
     match raw {
         Some(raw) => &mut raw.deferred,
@@ -43,6 +56,7 @@ struct View {
     permit: Option<PathBuf>,
     until: Option<Until>,
     agent: Agent,
+    pids: Option<(u32, u32)>,
     rows: u16,
     cols: u16,
     preview: Option<Preview>,
@@ -103,7 +117,7 @@ impl View {
 
 #[derive(Default)]
 pub(super) struct Link {
-    requests: HashMap<String, (u16, u16)>,
+    requests: HashMap<String, (u16, u16, bool)>,
     views: HashMap<u32, View>,
     pub(super) local: Queue,
     pub(super) remote: Queue,
@@ -114,6 +128,8 @@ pub(super) struct Link {
     continuation: Option<(u32, usize)>,
     raw: Option<Raw>,
     pending: bool,
+    frames: [u64; 9],
+    passed: u64,
 }
 
 impl Link {
@@ -149,17 +165,14 @@ impl Link {
                 && self.requests.len() < 1024
                 && matches!(args.get("observe"), None | Some(Value::Bool(false)))
             {
-                self.requests.insert(
-                    id,
-                    (
-                        args["rows"].as_u64()?.try_into().ok()?,
-                        args["cols"].as_u64()?.try_into().ok()?,
-                    ),
-                );
+                let rows = args["rows"].as_u64()?.try_into().ok()?;
+                let cols = args["cols"].as_u64()?.try_into().ok()?;
+                let resumed = args.get("resumed") == Some(&Value::Bool(true));
+                self.requests.insert(id, (rows, cols, resumed));
             }
             return Some(());
         }
-        let (rows, cols) = self.requests.remove(&id)?;
+        let (rows, cols, resumed) = self.requests.remove(&id)?;
         let result = &m["result"];
         let ch = u32::try_from(result["channel"].as_u64()?).ok()?;
         if ch == 0
@@ -170,11 +183,14 @@ impl Link {
             return None;
         }
         let terminal = &result["terminal"];
-        // An immediate attach can precede the first agent status.
-        let app = terminal["status"]["app"]
-            .as_str()
-            .or_else(|| terminal["argv"][0].as_str()?.rsplit('/').next())?;
-        let agent = Agent::named(if app == "claude-code" { "claude" } else { app })?;
+        let recognized = recognize(terminal);
+        let pids = recognized.and_then(|agent| resume_key(terminal, agent));
+        let want = match (resumed, recognized, pids) {
+            (true, Some(agent), Some((terminal, foreground))) => {
+                Some((agent_name(agent), terminal, foreground))
+            }
+            _ => None,
+        };
         let permit = permit_path(self.base.as_deref(), terminal);
         let until = permit.as_ref().and_then(|p| {
             if self
@@ -184,13 +200,15 @@ impl Link {
             {
                 None
             } else {
-                Until::claim(p)
+                Until::claim(p, want)
             }
         });
+        let agent = recognized?;
         let mut view = View {
             permit,
             until,
             agent,
+            pids,
             rows,
             cols,
             preview: None,
@@ -204,7 +222,19 @@ impl Link {
         Some(())
     }
 
+    pub(super) fn take_passed(&mut self) -> u64 {
+        std::mem::take(&mut self.passed)
+    }
+
+    pub(super) fn take_frames(&mut self) -> [u64; 9] {
+        std::mem::take(&mut self.frames)
+    }
+
     fn frame(&mut self, incoming: bool, ch: u32, kind: u8, data: &[u8]) {
+        self.frame_defer(incoming, ch, kind, data, &[]);
+    }
+
+    fn frame_defer(&mut self, incoming: bool, ch: u32, kind: u8, data: &[u8], next: &[u8]) {
         {
             let out = local_writes(&mut self.raw, &mut self.local);
             if incoming && kind != DATA && kind != CREDIT {
@@ -234,6 +264,9 @@ impl Link {
             return;
         }
         let Some(view) = self.views.get_mut(&ch) else {
+            if !incoming && kind == DATA {
+                self.passed = self.passed.saturating_add(1);
+            }
             return send(dest, ch, kind, data);
         };
         if !incoming && kind == CREDIT && data.len() == 4 && view.extra > 0 {
@@ -252,6 +285,8 @@ impl Link {
                     // Keep remote context across grants. Never parse denied keystrokes.
                     if incoming {
                         p.observe(data);
+                    } else {
+                        self.frames[0] = self.frames[0].saturating_add(1);
                     }
                     return send(dest, ch, kind, data);
                 }
@@ -289,6 +324,7 @@ impl Link {
                     }
                 } else {
                     send(&mut self.remote, ch, kind, data);
+                    self.frames[1] = self.frames[1].saturating_add(1);
                     if self.raw.is_some()
                         || self.pending
                         || self.local.len() + PREVIEW_RESERVE >= LOCAL_LIMIT
@@ -302,7 +338,9 @@ impl Link {
                         }
                         return;
                     }
-                    let preview = p.key(data);
+                    let paint = !(Preview::complete_sgr_wheel(data)
+                        && identical_complete_next(next, ch, data));
+                    let preview = p.count_key_paint(data, &mut self.frames, paint);
                     view.display(&mut self.local, ch, &preview, 0);
                 }
                 return;
@@ -394,6 +432,22 @@ impl Link {
 
     pub(super) fn pending(&self) -> bool {
         self.pending
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        !self.pending && self.continuation.is_none() && self.raw.is_none()
+    }
+
+    pub(super) fn park_grants(&mut self) {
+        for view in self.views.values_mut() {
+            let Some((terminal, foreground)) = view.pids else {
+                continue;
+            };
+            let Some(until) = view.until.as_mut() else {
+                continue;
+            };
+            until.park(agent_name(view.agent), terminal, foreground);
+        }
     }
 
     pub(super) fn parse(&mut self, incoming: bool, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -558,12 +612,70 @@ impl Link {
                 self.pending = true;
                 break;
             }
-            self.frame(incoming, ch, kind, &rest[9..9 + n]);
+            let data = &rest[9..9 + n];
+            self.frame_defer(incoming, ch, kind, data, &rest[9 + n..]);
             rest = &rest[9 + n..];
             frames += 1;
         }
         *off = buf.len() - rest.len();
         Ok(())
+    }
+}
+
+fn named_app(name: &str) -> Option<Agent> {
+    Agent::named(if name == "claude-code" {
+        "claude"
+    } else {
+        name
+    })
+}
+
+fn agent_name(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Codex => "codex",
+        Agent::Claude => "claude",
+        Agent::Agy => "agy",
+    }
+}
+
+fn direct_agent(terminal: &Value) -> Option<Agent> {
+    named_app(terminal["argv"][0].as_str()?.rsplit('/').next()?)
+}
+
+fn recognize(terminal: &Value) -> Option<Agent> {
+    match terminal.get("foreground") {
+        None | Some(Value::Null) => {}
+        Some(fg) if fg.is_object() => match fg.get("name") {
+            Some(Value::String(name)) if !name.is_empty() => return named_app(name),
+            _ => return None,
+        },
+        Some(_) => return None,
+    }
+    match terminal["status"]["app"].as_str() {
+        Some(app) => named_app(app),
+        None => direct_agent(terminal),
+    }
+}
+
+fn positive_pid(value: Option<&Value>) -> Option<u32> {
+    u32::try_from(value?.as_u64()?).ok().filter(|pid| *pid > 0)
+}
+
+fn resume_key(terminal: &Value, agent: Agent) -> Option<(u32, u32)> {
+    let term = positive_pid(terminal.get("pid"))?;
+    match terminal.get("foreground") {
+        None | Some(Value::Null) => (direct_agent(terminal) == Some(agent)).then_some((term, 0)),
+        Some(fg) if fg.is_object() => match fg.get("name") {
+            Some(Value::String(name)) if !name.is_empty() => {
+                if named_app(name) != Some(agent) {
+                    return None;
+                }
+                let foreground = positive_pid(fg.get("pid"))?;
+                Some((term, foreground))
+            }
+            _ => None,
+        },
+        Some(_) => None,
     }
 }
 
