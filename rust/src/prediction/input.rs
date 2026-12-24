@@ -47,6 +47,27 @@ fn sgr_mouse(data: &[u8]) -> Option<Mouse> {
     })
 }
 
+fn count_wheel(
+    n: &mut [u64; 9],
+    (before_scroll, _before_nudge): (i32, Option<bool>),
+    (after_scroll, after_nudge): (i32, Option<bool>),
+    reason: Option<super::NudgeReason>,
+) {
+    if after_nudge.is_some() {
+        n[4] = n[4].saturating_add(1);
+        if let Some(reason) = reason {
+            let slot = match reason {
+                super::NudgeReason::Outside => 6,
+                super::NudgeReason::Layout => 7,
+                super::NudgeReason::Cache => 8,
+            };
+            n[slot] = n[slot].saturating_add(1);
+        }
+    } else if after_scroll != before_scroll {
+        n[3] = n[3].saturating_add(1);
+    }
+}
+
 static REPORT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     regex::bytes::Regex::new(concat!(
         r"(?-u)\x1b(?:\[(?:[IO]|<[0-9]+;[0-9]+;[0-9]+[Mm]|M...|",
@@ -67,7 +88,24 @@ pub(super) struct Fragments {
 }
 
 impl Preview {
+    pub(crate) fn complete_sgr_wheel(data: &[u8]) -> bool {
+        matches!(sgr_mouse(data), Some(Mouse::Wheel { .. }))
+    }
+
     pub fn key(&mut self, data: &[u8]) -> Vec<u8> {
+        self.count_key(data, &mut [0; 9])
+    }
+
+    pub(crate) fn count_key(&mut self, data: &[u8], n: &mut [u64; 9]) -> Vec<u8> {
+        self.count_key_paint(data, n, true)
+    }
+
+    pub(crate) fn count_key_paint(
+        &mut self,
+        data: &[u8],
+        n: &mut [u64; 9],
+        paint: bool,
+    ) -> Vec<u8> {
         if !self.recognized() {
             // Input during an incomplete repaint can belong to another field.
             let input = if data.contains(&b'\x1b') {
@@ -76,6 +114,7 @@ impl Preview {
                 std::borrow::Cow::Borrowed(data)
             };
             if !input.is_empty() {
+                n[5] = n[5].saturating_add(1);
                 return self.block();
             }
             return Vec::new();
@@ -93,19 +132,27 @@ impl Preview {
         };
         if self.pending.keys.is_empty() {
             if let Some(mouse) = sgr_mouse(data) {
+                let before_nudge = self.nudge;
+                let wheel = matches!(mouse, Mouse::Wheel { .. });
                 match mouse {
                     Mouse::Wheel { up, y } => {
                         self.click = None;
+                        let before = (self.scroll, before_nudge);
                         self.wheel(up, y - 1);
+                        count_wheel(n, before, (self.scroll, self.nudge), self.last_nudge);
                     }
                     Mouse::Click { x, y } => {
                         self.scroll = 0;
+                        self.outstanding = 0;
                         self.nudge = None;
                         self.click = Some((y - 1, x - 1));
                     }
                 }
                 self.gesture_until = Some(Instant::now() + super::GESTURE);
-                return self.show(None);
+                if !paint && wheel && self.nudge.is_none() {
+                    return Vec::new();
+                }
+                return self.mouse_overlay(before_nudge);
             }
         }
         let has_escape = data.contains(&b'\x1b');
@@ -117,14 +164,22 @@ impl Preview {
                 }
             }
         }
+        let before = (self.scroll, self.nudge);
         let mouse = has_escape && self.pending.keys.is_empty() && self.note_mouse(data);
+        if mouse && self.click.is_none() {
+            count_wheel(n, before, (self.scroll, self.nudge), self.last_nudge);
+        }
         let input = if has_escape {
             REPORT.replace_all(data, &b""[..])
         } else {
             std::borrow::Cow::Borrowed(data)
         };
         if input.is_empty() {
-            return if mouse { self.show(None) } else { Vec::new() };
+            return if mouse {
+                self.mouse_overlay(before.1)
+            } else {
+                Vec::new()
+            };
         }
         let mut joined = std::mem::take(&mut self.fragments.utf8);
         let bytes: &[u8] = if joined.is_empty() {
@@ -144,7 +199,11 @@ impl Preview {
             Err(_) => return self.clear(),
         };
         if text.is_empty() {
-            return if mouse { self.show(None) } else { Vec::new() };
+            return if mouse {
+                self.mouse_overlay(before.1)
+            } else {
+                Vec::new()
+            };
         }
         let submit = text.ends_with(['\r', '\n']);
         let text = if submit {
@@ -156,6 +215,7 @@ impl Preview {
             return self.clear();
         }
         if self.pending.keys.chars().count() + text.chars().count() > 256 {
+            n[5] = n[5].saturating_add(1);
             return self.block();
         }
         if text.chars().any(super::combining) {
@@ -191,7 +251,11 @@ impl Preview {
             return out;
         }
         if !text.is_empty() {
-            out.extend(self.show(Some(text)));
+            let shown = self.show(Some(text));
+            if !shown.is_empty() {
+                n[2] = n[2].saturating_add(1);
+            }
+            out.extend(shown);
         }
         if submit && self.recognized() && self.overlay_cursor().is_some() {
             self.submit_hint = true;
@@ -199,6 +263,22 @@ impl Preview {
             out.extend(self.paint_gesture());
         }
         out
+    }
+
+    fn mouse_overlay(&mut self, before_nudge: Option<bool>) -> Vec<u8> {
+        let wheel_nudge =
+            self.nudge.is_some() && self.click.is_none() && self.pending.keys.is_empty();
+        if before_nudge.is_some() && wheel_nudge && self.nudge == before_nudge {
+            if self.restore.is_empty() {
+                self.show(None)
+            } else {
+                Vec::new()
+            }
+        } else if before_nudge.is_some() && wheel_nudge {
+            std::mem::take(&mut self.restore)
+        } else {
+            self.show(None)
+        }
     }
 }
 
@@ -211,6 +291,13 @@ mod tests {
         "\x1b[?2026h\x1b[2J\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› Ask Codex to do anything\x1b[4;3H\x1b[?2026l"
             .as_bytes()
             .to_vec()
+    }
+
+    fn composer(a: &str, b: &str) -> Vec<u8> {
+        format!(
+            "\x1b[?2026h\x1b[2J\x1b[1;1H{a}\x1b[2;1H{b}\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H› \x1b[4;3H\x1b[?2026l"
+        )
+        .into_bytes()
     }
 
     #[test]
@@ -324,5 +411,209 @@ mod tests {
         p.screen(&prompt());
         assert!(p.key(&"한".as_bytes()[..2]).is_empty());
         assert!(!p.key(&"한".as_bytes()[2..]).is_empty());
+    }
+
+    #[test]
+    fn count_key_counts_one_frame_per_class() {
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        let mut n = [0u64; 9];
+        p.count_key(b"x", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 0, 1, 0, 0, 0]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        p.count_key(b"a", &mut n);
+        p.count_key(b"a", &mut n);
+        assert_eq!(n, [0, 0, 2, 0, 0, 0, 0, 0, 0]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M", &mut n);
+        p.count_key(b"\x1b[<64;1;1M\x1b[<64;1;1M", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 2, 0, 0, 0, 2]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        p.history.push_back(b"row".to_vec());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M", &mut n);
+        assert_eq!(n[3] + n[4], 1);
+        assert_eq!(n[3] + n[4] + n[2] + n[5], 1);
+        assert_eq!(n[6] + n[7] + n[8], n[4]);
+    }
+
+    #[test]
+    fn wheel_burst_same_nudge_skips_restore_repaint() {
+        let up = &b"\x1b[<64;1;1M"[..];
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        let first = p.count_key(up, &mut n);
+        assert!(!first.is_empty());
+        let restore = p.restore.clone();
+        assert!(!restore.is_empty());
+        assert!(p.count_key(up, &mut n).is_empty());
+        assert_eq!(p.restore, restore);
+        assert_eq!(n[4], 2);
+        assert!(p.gesture_until.is_some());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        let restore = p.restore.clone();
+        assert!(p.key(&up[..5]).is_empty());
+        assert!(p.key(&up[5..]).is_empty());
+        assert_eq!(p.restore, restore);
+        assert!(p.gesture_until.is_some());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        let burst = [up, up].concat();
+        assert!(!p.count_key(&burst, &mut n).is_empty());
+        let restore = p.restore.clone();
+        assert!(p.count_key(&burst, &mut n).is_empty());
+        assert_eq!(p.restore, restore);
+        assert_eq!(n[4], 2);
+        assert!(p.gesture_until.is_some());
+    }
+
+    #[test]
+    fn complete_sgr_wheel_defers_paint_and_keeps_counts() {
+        let up = &b"\x1b[<64;1;1M"[..];
+        let down = &b"\x1b[<65;1;1M"[..];
+        assert!(Preview::complete_sgr_wheel(up));
+        assert!(Preview::complete_sgr_wheel(down));
+        assert!(!Preview::complete_sgr_wheel(b"\x1b[<0;3;4M"));
+        assert!(!Preview::complete_sgr_wheel(b"\x1b[<64;1;1M\x1b[<64;1;1M"));
+        assert!(!Preview::complete_sgr_wheel(b"\x1b[<64;1;1"));
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        assert!(!p.count_key_paint(up, &mut n, false).is_empty());
+        assert_eq!(n[4], 1);
+        let last = p.count_key_paint(up, &mut n, true);
+        assert!(last.is_empty());
+        assert_eq!(n[4], 2);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        let mut n = [0u64; 9];
+        assert!(!p.count_key_paint(down, &mut n, false).is_empty());
+        assert_eq!(n[4], 1);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(b"\x1b[<0;3;4M").is_empty());
+        let mut n = [0u64; 9];
+        assert!(!p.count_key_paint(up, &mut n, false).is_empty());
+        assert_eq!(n[4], 1);
+    }
+
+    #[test]
+    fn cold_up_then_buffered_downs_restore_stale_arrow() {
+        let up = &b"\x1b[<64;1;1M"[..];
+        let down = &b"\x1b[<65;1;1M"[..];
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        let first = p.count_key_paint(up, &mut n, true);
+        assert!(!first.is_empty());
+        assert_eq!(p.nudge, Some(true));
+        let restore = p.restore.clone();
+        assert!(!restore.is_empty());
+        let mid = p.count_key_paint(down, &mut n, false);
+        assert_eq!(p.nudge, Some(false));
+        assert_eq!(mid, restore);
+        assert!(p.restore.is_empty());
+        let last = p.count_key_paint(down, &mut n, true);
+        assert!(!last.is_empty());
+        assert!(last.windows("▼".len()).any(|w| w == "▼".as_bytes()));
+        assert!(!last.windows("▲".len()).any(|w| w == "▲".as_bytes()));
+        assert_eq!(n[4], 3);
+    }
+
+    #[test]
+    fn wheel_burst_still_paints_when_nudge_is_stale() {
+        let up = &b"\x1b[<64;1;1M"[..];
+        let down = &b"\x1b[<65;1;1M"[..];
+        let click = &b"\x1b[<0;3;4M"[..];
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        assert!(!p.key(click).is_empty());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        assert!(!p.key(b"a").is_empty());
+        assert_eq!(p.pending.keys, "a");
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        assert!(!p.key(down).is_empty());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        assert!(!p.key(up).is_empty());
+        p.expire(Instant::now() + std::time::Duration::from_secs(1));
+        assert!(!p.key(up).is_empty());
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&composer("AAAA", "BBBB"));
+        p.screen(&composer("BBBB", "CCCC"));
+        p.screen(&composer("CCCC", "DDDD"));
+        p.screen(&composer("CCCC", "DDDD"));
+        assert!(!p.key(up).is_empty());
+        assert!(!p.key(up).is_empty());
+    }
+
+    #[test]
+    fn count_key_splits_nudge_reasons_once_per_frame() {
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;4M", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 1, 0, 1, 0, 0]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        p.region = None;
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 1, 0, 0, 1, 0]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M\x1b[<64;1;1M", &mut n);
+        assert_eq!(n, [0, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+        let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+        p.screen(&prompt());
+        p.history.push_back(b"row".to_vec());
+        let mut n = [0u64; 9];
+        p.count_key(b"\x1b[<64;1;1M", &mut n);
+        assert_eq!(n[3], 1);
+        assert_eq!(n[4], 0);
+        assert_eq!(&n[6..], &[0, 0, 0]);
     }
 }

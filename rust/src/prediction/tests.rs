@@ -484,6 +484,78 @@ fn scroll_preview_handles_split_ack_precedence_and_resize() {
     assert!(p.expire(Instant::now() + Duration::from_secs(1)).is_empty());
 }
 
+#[test]
+fn scroll_preview_keeps_origin_across_reversed_late_ack() {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    for (a, b) in [("AB", "BC"), ("BC", "CD"), ("CD", "DE"), ("DE", "EF")] {
+        display.process(&p.screen(&transcript_frame(a, b)));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    display.process(&p.key(b"\x1b[<64;1;1M"));
+    display.process(&p.key(b"\x1b[<64;1;1M"));
+    display.process(&p.key(b"\x1b[<65;1;1M"));
+    display.process(&p.key(b"\x1b[<65;1;1M"));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    assert_eq!(cells(display.screen(), 1, 0, 80).trim(), "EF");
+
+    let first = transcript_frame("CD", "DE");
+    for part in first.chunks(10) {
+        display.process(&p.screen(part));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    assert_eq!(cells(display.screen(), 1, 0, 80).trim(), "EF");
+    display.process(&p.screen(&transcript_frame("BC", "CD")));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    assert_eq!(cells(display.screen(), 1, 0, 80).trim(), "EF");
+    display.process(&p.screen(&transcript_frame("DE", "EF")));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "DE");
+    assert_eq!(cells(display.screen(), 1, 0, 80).trim(), "EF");
+    assert!(!p.painted_wheel());
+    assert_eq!(p.scroll, 0);
+    assert_eq!(p.outstanding, 0);
+}
+
+fn prime_cached_scroll() -> Preview {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    for (a, b) in [("AB", "BC"), ("BC", "CD"), ("CD", "DE"), ("DE", "EF")] {
+        p.screen(&transcript_frame(a, b));
+    }
+    p
+}
+
+#[test]
+fn painted_wheel_full_sync_skips_stale_restore_and_keeps_residual() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut p = prime_cached_scroll();
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&transcript_frame("DE", "EF"));
+    for _ in 0..3 {
+        display.process(&p.key(WHEEL_UP));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "AB");
+    let frame = transcript_frame("CD", "DE");
+    let out = p.screen(&frame);
+    assert!(
+        out.starts_with(b"\x1b[?2026h\x1b[2J\x1b[1;1H"),
+        "{}",
+        String::from_utf8_lossy(&out[..out.len().min(48)])
+    );
+    assert_eq!(&out[..frame.len()], frame.as_slice());
+    display.process(&out);
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "AB");
+    display.process(&p.expire(later));
+    assert_eq!(cells(display.screen(), 0, 0, 80).trim(), "CD");
+
+    let mut p = prime_cached_scroll();
+    assert!(!p.key(WHEEL_UP).is_empty());
+    let inc = b"\x1b[4;3H";
+    let out = p.screen(inc);
+    assert!(out.ends_with(inc));
+    assert!(out.len() > inc.len());
+    assert!(!out.starts_with(inc));
+}
+
 fn row_clears(bytes: &[u8]) -> usize {
     bytes.windows(4).filter(|w| w == b"\x1b[2K").count()
 }
@@ -793,6 +865,255 @@ fn wheel_scrolls_one_row_per_event_past_burst_and_back() {
     display.process(&p.expire(Instant::now() + Duration::from_secs(1)));
     assert_eq!(display.screen().contents(), real_contents);
     assert_eq!(display.screen().cursor_position(), real_cursor);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EdgeCase {
+    Header,
+    Status,
+    Both,
+}
+
+const TALL_ROWS: u16 = 32;
+const TALL_COLS: u16 = 80;
+
+fn tall_lines(origin: usize, frame: usize, case: EdgeCase) -> Vec<String> {
+    let (header, status) = match case {
+        EdgeCase::Header => (true, false),
+        EdgeCase::Status => (false, true),
+        EdgeCase::Both => (true, true),
+    };
+    let mut lines = Vec::with_capacity(26);
+    if header {
+        lines.push("HEADER".into());
+    }
+    let moving = 26 - header as usize - status as usize;
+    lines.extend((origin..origin + moving).map(|i| format!("LINE{i:02}")));
+    if status {
+        lines.push(format!("STAT{frame:02}"));
+    }
+    lines
+}
+
+fn tall_frame_from(lines: &[String]) -> Vec<u8> {
+    let mut out = String::from("\x1b[?2026h\x1b[2J");
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&format!("\x1b[{};1H{line}", i + 1));
+    }
+    out.push_str(
+        "\x1b[27;1H────────\x1b[29;1H────────\x1b[30;1H? for shortcuts\x1b[28;1H› \x1b[28;3H\x1b[?2026l",
+    );
+    out.into_bytes()
+}
+
+fn tall_frame(origin: usize, frame: usize, case: EdgeCase) -> Vec<u8> {
+    tall_frame_from(&tall_lines(origin, frame, case))
+}
+
+fn tall_band(origin: usize, frame: usize) -> Vec<String> {
+    let mut lines = vec!["HEADER0".into(), "HEADER1".into()];
+    lines.extend((origin..origin + 21).map(|i| format!("LINE{i:02}")));
+    lines.extend((0..3).map(|s| format!("STAT{s}_{frame:02}")));
+    lines
+}
+
+fn assert_tall(screen: &vt100::Screen, lines: &[String]) {
+    for (i, want) in lines.iter().enumerate() {
+        assert_eq!(
+            cells(screen, i as u16, 0, TALL_COLS).trim(),
+            want.trim(),
+            "row {i}"
+        );
+    }
+}
+
+fn assert_tall_rows(screen: &vt100::Screen, origin: usize, frame: usize, case: EdgeCase) {
+    for (i, want) in tall_lines(origin, frame, case).iter().enumerate() {
+        let got = cells(screen, i as u16, 0, TALL_COLS);
+        assert_eq!(got.trim(), want.trim(), "row {i} origin={origin} {case:?}");
+    }
+}
+
+fn prime_tall(case: EdgeCase) -> Preview {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", TALL_ROWS, TALL_COLS);
+    for k in 0..=10 {
+        p.screen(&tall_frame(k, k, case));
+    }
+    p
+}
+
+#[test]
+fn wheel_back_keeps_fixed_header_status_and_paints_prior() {
+    let later = Instant::now() + Duration::from_secs(1);
+    for case in [EdgeCase::Header, EdgeCase::Status, EdgeCase::Both] {
+        let mut cached = prime_tall(case);
+        let mut uncached = prime_tall(case);
+        uncached.drop_wheel_preview();
+        assert_eq!(cached.history.len(), 10, "{case:?}");
+        let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+        display.process(&tall_frame(10, 10, case));
+        assert_tall_rows(display.screen(), 10, 10, case);
+
+        let first = cached.key(WHEEL_UP);
+        assert_eq!(first, uncached.key(WHEEL_UP), "{case:?}");
+        assert!(!first.is_empty(), "{case:?}");
+        display.process(&first);
+        assert_tall_rows(display.screen(), 9, 10, case);
+
+        for _ in 0..4 {
+            let step = cached.key(WHEEL_UP);
+            assert_eq!(step, uncached.key(WHEEL_UP), "{case:?}");
+            display.process(&step);
+        }
+        assert_tall_rows(display.screen(), 5, 10, case);
+
+        let back = cached.key(WHEEL_DOWN);
+        assert_eq!(back, uncached.key(WHEEL_DOWN), "{case:?}");
+        display.process(&back);
+        assert_tall_rows(display.screen(), 6, 10, case);
+
+        let restored = cached.expire(later);
+        assert_eq!(restored, uncached.expire(later), "{case:?}");
+        display.process(&restored);
+        assert_tall_rows(display.screen(), 10, 10, case);
+
+        display.process(&cached.screen(&tall_frame(9, 11, case)));
+        uncached.screen(&tall_frame(9, 11, case));
+        uncached.drop_wheel_preview();
+        assert_tall_rows(display.screen(), 9, 11, case);
+        let down = cached.key(WHEEL_DOWN);
+        assert_eq!(down, uncached.key(WHEEL_DOWN), "{case:?}");
+        assert!(!down.is_empty(), "{case:?}");
+        display.process(&down);
+        assert_tall_rows(display.screen(), 10, 11, case);
+    }
+}
+
+#[test]
+fn scroll_preview_tracks_original_extreme_across_reversed_ack() {
+    let case = EdgeCase::Both;
+
+    let mut p = prime_tall(case);
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&tall_frame(10, 10, case));
+    for _ in 0..3 {
+        display.process(&p.key(WHEEL_UP));
+    }
+    display.process(&p.key(WHEEL_DOWN));
+    assert_tall_rows(display.screen(), 8, 10, case);
+    assert_eq!(p.scroll, 2);
+    assert_eq!(p.outstanding, 3);
+
+    display.process(&p.screen(&tall_frame(7, 11, case)));
+    assert_tall_rows(display.screen(), 8, 11, case);
+    assert_eq!(p.scroll, -1);
+    assert_eq!(p.outstanding, 0);
+    assert!(p.painted_wheel());
+
+    display.process(&p.screen(&tall_frame(8, 12, case)));
+    assert_tall_rows(display.screen(), 8, 12, case);
+    assert!(!p.painted_wheel());
+    assert_eq!(p.scroll, 0);
+    assert_eq!(p.outstanding, 0);
+    display.process(&p.key(WHEEL_UP));
+    assert_tall_rows(display.screen(), 7, 12, case);
+
+    let mut p = prime_tall(case);
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&tall_frame(10, 10, case));
+    for _ in 0..3 {
+        display.process(&p.key(WHEEL_UP));
+    }
+    display.process(&p.key(WHEEL_DOWN));
+    display.process(&p.screen(&tall_frame(8, 11, case)));
+    assert_tall_rows(display.screen(), 8, 11, case);
+    assert_eq!(p.scroll, 0);
+    assert_eq!(p.outstanding, 1);
+    assert_eq!(p.painted_scroll, None);
+    assert!(p.painted_wheel());
+
+    display.process(&p.screen(&tall_frame(7, 12, case)));
+    assert_tall_rows(display.screen(), 8, 12, case);
+    assert_eq!(p.scroll, -1);
+
+    display.process(&p.screen(&tall_frame(8, 13, case)));
+    assert_tall_rows(display.screen(), 8, 13, case);
+    assert!(!p.painted_wheel());
+    assert_eq!(p.scroll, 0);
+    assert_eq!(p.outstanding, 0);
+    display.process(&p.key(WHEEL_UP));
+    assert_tall_rows(display.screen(), 7, 13, case);
+
+    let mut p = prime_tall(case);
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&tall_frame(10, 10, case));
+    for _ in 0..3 {
+        display.process(&p.key(WHEEL_UP));
+    }
+    display.process(&p.key(WHEEL_DOWN));
+    display.process(&p.screen(&tall_frame(8, 11, case)));
+    assert_eq!(p.painted_scroll, None);
+    assert_eq!(p.outstanding, 1);
+    display.process(&p.key(WHEEL_UP));
+    assert_tall_rows(display.screen(), 7, 11, case);
+}
+
+#[test]
+fn in_place_last_three_keeps_history_wheel_restore_and_clears() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut p = prime_tall(EdgeCase::Both);
+    assert_eq!(p.history.len(), 10);
+    let mut edited = tall_lines(10, 10, EdgeCase::Both);
+    let n = edited.len();
+    edited[n - 3] = "EDIT0".into();
+    edited[n - 2] = "EDIT1".into();
+    edited[n - 1] = "EDIT2".into();
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&p.screen(&tall_frame_from(&edited)));
+    assert_eq!(p.history.len(), 10);
+    assert_tall(display.screen(), &edited);
+    for _ in 0..5 {
+        display.process(&p.key(WHEEL_UP));
+    }
+    assert_eq!(cells(display.screen(), 0, 0, TALL_COLS).trim(), "HEADER");
+    assert_eq!(cells(display.screen(), 1, 0, TALL_COLS).trim(), "LINE05");
+    assert_eq!(cells(display.screen(), 2, 0, TALL_COLS).trim(), "LINE06");
+    display.process(&p.expire(later));
+    assert_tall(display.screen(), &edited);
+    let unrelated: Vec<String> = (0..26).map(|i| format!("OTHER{i:02}")).collect();
+    display.process(&p.screen(&tall_frame_from(&unrelated)));
+    assert_eq!(p.history.len(), 0);
+    display.process(&p.key(WHEEL_UP));
+    let shown = display.screen().contents();
+    assert!(shown.contains("OTHER00"), "{shown}");
+    assert!(!shown.contains("LINE05"), "{shown}");
+    assert!(!shown.contains("EDIT0"), "{shown}");
+}
+
+#[test]
+fn dual_header_triple_status_wheel_reverse_and_status_keeps_future() {
+    let later = Instant::now() + Duration::from_secs(1);
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", TALL_ROWS, TALL_COLS);
+    for k in 0..=10 {
+        p.screen(&tall_frame_from(&tall_band(k, k)));
+    }
+    assert_eq!(p.history.len(), 10);
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&tall_frame_from(&tall_band(10, 10)));
+    display.process(&p.key(WHEEL_UP));
+    assert_tall(display.screen(), &tall_band(9, 10));
+    display.process(&p.key(WHEEL_DOWN));
+    assert_tall(display.screen(), &tall_band(10, 10));
+    display.process(&p.expire(later));
+    assert_tall(display.screen(), &tall_band(10, 10));
+    display.process(&p.screen(&tall_frame_from(&tall_band(9, 11))));
+    assert_eq!(p.future.len(), 1);
+    assert_tall(display.screen(), &tall_band(9, 11));
+    display.process(&p.screen(&tall_frame_from(&tall_band(9, 12))));
+    assert_eq!(p.future.len(), 1);
+    assert_tall(display.screen(), &tall_band(9, 12));
+    display.process(&p.key(WHEEL_DOWN));
+    assert_tall(display.screen(), &tall_band(10, 12));
 }
 
 #[test]

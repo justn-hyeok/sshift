@@ -33,6 +33,8 @@ struct Win {
     max_busy: u64,
     max_dispatch: u64,
     remote_nonempty: u64,
+    frames: [u64; 9],
+    passed: u64,
 }
 
 pub struct Speed {
@@ -44,7 +46,7 @@ pub struct Speed {
     last_read: Option<Instant>,
     local_since: Option<Instant>,
     remote_since: Option<Instant>,
-    tx: Option<SyncSender<[u64; 12]>>,
+    tx: Option<SyncSender<[u64; 22]>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -138,10 +140,20 @@ impl Speed {
             w.max_dispatch,
             w.remote_nonempty,
             overload,
+            w.frames[0],
+            w.frames[1],
+            w.frames[2],
+            w.frames[3],
+            w.frames[4],
+            w.frames[5],
+            w.frames[6],
+            w.frames[7],
+            w.frames[8],
+            w.passed,
         ]);
     }
 
-    fn send(&mut self, row: [u64; 12]) {
+    fn send(&mut self, row: [u64; 22]) {
         if self.tx.is_none() {
             let Some(p) = self.paths.clone() else {
                 return;
@@ -256,6 +268,20 @@ impl Speed {
             self.roll(now);
         }
     }
+
+    pub fn frames(&mut self, now: Instant, n: [u64; 9], passed: u64) {
+        if !self.live(now) {
+            return;
+        }
+        if passed != 0 || n.iter().any(|&c| c != 0) {
+            self.mark(now);
+            self.win.passed = self.win.passed.saturating_add(passed);
+            for (dst, src) in self.win.frames.iter_mut().zip(n) {
+                *dst = dst.saturating_add(src);
+            }
+        }
+        self.roll(now);
+    }
 }
 
 impl Drop for Speed {
@@ -349,14 +375,35 @@ fn append(p: &Paths, data: &[u8]) -> io::Result<()> {
     file.flush()
 }
 
-fn drain(rx: Receiver<[u64; 12]>, p: Paths) {
+fn drain(rx: Receiver<[u64; 22]>, p: Paths) {
     while let Ok(r) = rx.recv() {
         if !allowed(&p) {
             continue;
         }
         let line = format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {}\n",
-            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7],
+            r[8],
+            r[9],
+            r[10],
+            r[11],
+            r[12],
+            r[13],
+            r[14],
+            r[15],
+            r[16],
+            r[17],
+            r[18],
+            r[19],
+            r[20],
+            r[21]
         );
         let _ = append(&p, line.as_bytes());
     }
@@ -401,7 +448,7 @@ mod tests {
             .lines()
             .map(|l| {
                 let cols: Vec<u64> = l.split(' ').map(|v| v.parse().unwrap()).collect();
-                assert_eq!(cols.len(), 12);
+                assert_eq!(cols.len(), 22);
                 assert!(cols[0] >= 1_600_000_000);
                 cols[1..].to_vec()
             })
@@ -418,7 +465,12 @@ mod tests {
         s.tick(t + WINDOW);
         drop(s);
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(rows(&root), vec![vec![0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(
+            rows(&root),
+            vec![vec![
+                0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]]
+        );
     }
 
     #[test]
@@ -450,7 +502,17 @@ mod tests {
                 0,
                 0,
                 400_000_000,
-                1
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
             ]]
         );
     }
@@ -467,7 +529,12 @@ mod tests {
         fs::remove_file(root.join("speed.disabled")).unwrap();
         s.remote_read(t + CACHE + CACHE + CACHE + Duration::from_millis(10), 5);
         drop(s);
-        assert_eq!(rows(root), vec![vec![0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(
+            rows(root),
+            vec![vec![
+                0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]]
+        );
     }
 
     #[test]
@@ -519,7 +586,12 @@ mod tests {
         s.tick(t + WINDOW);
         drop(s);
         assert_eq!(fs::metadata(&roll).unwrap().len(), MAX_LOG);
-        assert_eq!(rows(root), vec![vec![0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        assert_eq!(
+            rows(root),
+            vec![vec![
+                0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ]]
+        );
     }
 
     #[test]
@@ -538,7 +610,8 @@ mod tests {
         assert_eq!(
             rows(root),
             vec![vec![
-                0, 0, 0, 0, 4, 0, 0, 20_000_000, 30_000_000, 60_000_000, 1
+                0, 0, 0, 0, 4, 0, 0, 20_000_000, 30_000_000, 60_000_000, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0
             ]]
         );
     }
@@ -581,7 +654,10 @@ mod tests {
         drop(s);
         let r = rows(root);
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0], vec![0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            r[0],
+            vec![0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]
@@ -614,8 +690,14 @@ mod tests {
         drop(s);
         let r = rows(root);
         assert_eq!(r.len(), 2);
-        assert_eq!(r[0], vec![0, 4, 3_000, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(r[1], vec![0, 0, 2_000, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            r[0],
+            vec![0, 4, 3_000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            r[1],
+            vec![0, 0, 2_000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]
@@ -636,5 +718,27 @@ mod tests {
         assert_eq!(r[0][10], 1);
         assert_eq!(r[1][9], 51_000_000);
         assert_eq!(r[1][10], 1);
+    }
+
+    #[test]
+    fn appends_frame_counts_after_core_fields() {
+        let d = dir("frames");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.frames(t, [1, 2, 3, 4, 5, 6, 7, 8, 9], 3);
+        s.frames(
+            t + Duration::from_millis(10),
+            [1, 0, 0, 1, 0, 0, 1, 0, 0],
+            1,
+        );
+        s.tick(t + WINDOW);
+        drop(s);
+        assert_eq!(
+            rows(root),
+            vec![vec![
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 5, 5, 6, 8, 8, 9, 4
+            ]]
+        );
     }
 }

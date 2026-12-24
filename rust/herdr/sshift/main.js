@@ -64,7 +64,29 @@ const parse = text => {
   try { return JSON.parse(text); } catch { return null; }
 };
 
-const appOf = info => info?.status?.app ?? info?.argv?.[0]?.split("/").pop();
+const recognize = info => {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return { app: null, pid: null };
+  let pid = null;
+  if (info.foreground !== undefined && info.foreground !== null) {
+    const fg = info.foreground;
+    if (typeof fg !== "object" || Array.isArray(fg)) return { app: null, pid: null };
+    if (typeof fg.name !== "string" || fg.name.trim().length === 0) return { app: null, pid: null };
+    if (fg.pid !== undefined && fg.pid !== null) {
+      if (!Number.isSafeInteger(fg.pid) || fg.pid <= 0) return { app: null, pid: null };
+      pid = fg.pid;
+    }
+    return { app: fg.name, pid };
+  }
+  const statusApp = info.status?.app;
+  if (statusApp !== undefined && statusApp !== null) {
+    if (typeof statusApp !== "string") return { app: null, pid: null };
+    return { app: statusApp || null, pid };
+  }
+  const first = Array.isArray(info.argv) ? info.argv[0] : null;
+  if (typeof first !== "string" || !first) return { app: null, pid: null };
+  const base = first.split("/").pop();
+  return { app: base || null, pid };
+};
 
 const eachLimit = async (items, max, fn) => {
   const results = new Array(items.length);
@@ -214,7 +236,7 @@ export default class Sshift extends View {
           const info = parse(result.stdout);
           if (!info || info.address !== c.address || info.state !== "live") return null;
           if (!Number.isSafeInteger(info.created_ms) || info.created_ms <= 0) return null;
-          const app = appOf(info);
+          const { app, pid } = recognize(info);
           const path = folder(c.host) + "/" + c.id + "-" + info.created_ms + ".preview";
           const enabled = await fileState(path);
           if (request !== this.request) return null;
@@ -230,7 +252,7 @@ export default class Sshift extends View {
           if (!enabled && !tabEnabled && !supported) return null;
           return {
             host: c.host, machine: c.machine, target: c.target, address: c.address, id: c.id,
-            createdMs: info.created_ms, app: app || "셸", supported, live: true,
+            createdMs: info.created_ms, app: app || "셸", supported, live: true, foregroundPid: pid,
             path, enabled, tabEnabled, attachment,
             name: c.address + " · " + (app || "셸"),
           };
@@ -397,8 +419,13 @@ export default class Sshift extends View {
       const info = parse(infoRes.stdout);
       if (!info || info.address !== item.address || info.state !== "live") return { error: "탭이 종료되었습니다." };
       if (info.created_ms !== item.createdMs) return { error: "탭 생성 정보가 변경되었습니다." };
-      const app = appOf(info);
+      const { app, pid } = recognize(info);
       if (!agents.includes(app) || app !== item.app) return { error: "앱 정보가 변경되었습니다." };
+      const storedPid = item.foregroundPid ?? null;
+      const currentPid = pid ?? null;
+      if ((storedPid !== null || currentPid !== null) && storedPid !== currentPid) {
+        return { error: "포그라운드 프로세스가 변경되었습니다." };
+      }
       if (request !== this.request) return "stale";
       return { ready: true, item, path };
     } catch (error) {
@@ -531,7 +558,7 @@ export default class Sshift extends View {
       .child(h_flex().items_center()
         .child(div().flex_1().font_semibold().text_size(16).child("sshift  ·  입력 예측"))
         .child(button("close", "닫기", () => closeOverlay(props().overlay))))
-      .child(note("기본은 원격 화면만 표시합니다. 탭별로 15분 또는 닫을 때까지 예측을 허용할 수 있습니다. 탭을 닫거나 연결을 끊으면 해당 세션이 끝납니다."))
+      .child(note("기본은 원격 화면만 표시합니다. 탭별로 15분 또는 닫을 때까지 예측을 허용할 수 있습니다. 짧은 연결 끊김은 120초 안에 같은 터미널과 같은 프로세스로 다시 연결하면 이어집니다. 탭을 닫거나 허용을 취소하면 해제 상태가 유지됩니다."))
       .child(h_flex().items_center().gap(8)
         .child(Input.new(this.input).flex_1().h(34).px(10).rounded(7).border_1()
           .border_color(t.border).bg(t.background).text_color(t.foreground).text_size(13))

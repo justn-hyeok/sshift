@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OPEN_MODE: u32 = 0o600;
 const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -37,14 +37,17 @@ pub(crate) struct Until {
     file: File,
     open: PathBuf,
     tab: PathBuf,
+    resume: PathBuf,
     id: [u8; 32],
+    parked: bool,
 }
 
 impl Until {
-    pub(crate) fn claim(permit: &Path) -> Option<Self> {
+    pub(crate) fn claim(permit: &Path, want: Option<(&str, u32, u32)>) -> Option<Self> {
         let dir = permit.parent()?;
         host_dir(dir)?;
         let open = appended(permit, b".open");
+        let resume = appended(permit, b".resume");
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -55,27 +58,74 @@ impl Until {
             .ok()?;
         owned_open(&file, &open)?;
         file.try_lock().ok()?;
-        owned_open(&file, &open)?;
-        let id = fresh_id()?;
-        file.set_len(0).ok()?;
-        file.seek(SeekFrom::Start(0)).ok()?;
-        file.write_all(&id).ok()?;
-        let mut suffix = [0u8; 37];
-        suffix[0] = b'.';
-        suffix[1..33].copy_from_slice(&id);
-        suffix[33..].copy_from_slice(b".tab");
+        let meta = owned_open(&file, &open)?;
+        let parked = take_resume(&resume);
+        let existing = (meta.len() == 32).then(|| read_id(&mut file)).flatten();
+        let now = unix_secs();
+        let keep = match (parked, want, existing, now) {
+            (Some(p), Some((agent, term, fg)), Some(id), Some(now))
+                if p.matches(&id, agent, term, fg, now) && private_tab(&tab_path(permit, &id)) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        if let Some(prior) = existing {
+            if keep != Some(prior) {
+                let _ = fs::remove_file(tab_path(permit, &prior));
+            }
+        }
+        let id = if let Some(id) = keep {
+            id
+        } else {
+            let id = fresh_id()?;
+            file.set_len(0).ok()?;
+            file.seek(SeekFrom::Start(0)).ok()?;
+            file.write_all(&id).ok()?;
+            id
+        };
         Some(Self {
             file,
             open,
-            tab: appended(permit, &suffix),
+            tab: tab_path(permit, &id),
+            resume,
             id,
+            parked: false,
         })
     }
 
     pub(crate) fn granted(&self) -> bool {
-        self.tab.symlink_metadata().ok().is_some_and(|m| {
-            m.is_file() && m.len() == 0 && m.uid() == uid() && m.mode() & 0o022 == 0
-        })
+        private_tab(&self.tab)
+    }
+
+    pub(crate) fn park(&mut self, agent: &str, terminal: u32, foreground: u32) {
+        if self.parked || !self.granted() || !self.ours() {
+            return;
+        }
+        let Some(now) = unix_secs() else {
+            return;
+        };
+        let Ok(id) = std::str::from_utf8(&self.id) else {
+            return;
+        };
+        let line = format!(
+            "{id} {agent} {terminal} {foreground} {}\n",
+            now.saturating_add(120)
+        );
+        let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OPEN_MODE)
+            .custom_flags(OPEN_FLAGS)
+            .open(&self.resume)
+        else {
+            return;
+        };
+        if file.write_all(line.as_bytes()).is_err() || owned_open(&file, &self.resume).is_none() {
+            let _ = fs::remove_file(&self.resume);
+            return;
+        }
+        self.parked = true;
     }
 
     fn ours(&mut self) -> bool {
@@ -90,6 +140,9 @@ impl Until {
 
 impl Drop for Until {
     fn drop(&mut self) {
+        if self.parked {
+            return;
+        }
         let _ = fs::remove_file(&self.tab);
         if self.ours() {
             let _ = fs::remove_file(&self.open);
@@ -105,6 +158,115 @@ fn appended(path: &Path, suffix: &[u8]) -> PathBuf {
     let mut bytes = path.as_os_str().as_bytes().to_vec();
     bytes.extend_from_slice(suffix);
     PathBuf::from(OsStr::from_bytes(&bytes))
+}
+
+fn tab_path(permit: &Path, id: &[u8; 32]) -> PathBuf {
+    let mut suffix = [0u8; 37];
+    suffix[0] = b'.';
+    suffix[1..33].copy_from_slice(id);
+    suffix[33..].copy_from_slice(b".tab");
+    appended(permit, &suffix)
+}
+
+fn private_tab(path: &Path) -> bool {
+    path.symlink_metadata()
+        .ok()
+        .is_some_and(|m| m.is_file() && m.len() == 0 && m.uid() == uid() && m.mode() & 0o022 == 0)
+}
+
+fn read_id(file: &mut File) -> Option<[u8; 32]> {
+    let mut buf = [0u8; 32];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    buf.iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some(buf)
+}
+
+struct Resume {
+    id: [u8; 32],
+    agent: String,
+    terminal: u32,
+    foreground: u32,
+    expire: u64,
+}
+
+impl Resume {
+    fn matches(
+        &self,
+        id: &[u8; 32],
+        agent: &str,
+        terminal: u32,
+        foreground: u32,
+        now: u64,
+    ) -> bool {
+        &self.id == id
+            && self.agent == agent
+            && self.terminal == terminal
+            && self.foreground == foreground
+            && self.expire > now
+            && self.expire <= now.saturating_add(120)
+    }
+}
+
+fn take_resume(path: &Path) -> Option<Resume> {
+    let parsed = read_resume(path);
+    fs::remove_file(path).ok()?;
+    parsed
+}
+
+fn read_resume(path: &Path) -> Option<Resume> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(path)
+        .ok()?;
+    let meta = owned_open(&file, path)?;
+    let len = usize::try_from(meta.len()).ok()?;
+    if len == 0 || len > 256 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    file.read_exact(&mut buf[..len]).ok()?;
+    parse_resume(&buf[..len])
+}
+
+fn parse_resume(bytes: &[u8]) -> Option<Resume> {
+    let line = std::str::from_utf8(bytes).ok()?.trim_end_matches('\n');
+    if line.contains('\n') {
+        return None;
+    }
+    let mut parts = line.split(' ');
+    let id = parts.next()?;
+    let agent = parts.next()?;
+    let terminal = parts.next()?.parse().ok()?;
+    let foreground = parts.next()?.parse().ok()?;
+    let expire = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || id.len() != 32
+        || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || agent.is_empty()
+        || agent.len() > 16
+        || !agent.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut id_bytes = [0u8; 32];
+    id_bytes.copy_from_slice(id.as_bytes());
+    Some(Resume {
+        id: id_bytes,
+        agent: agent.to_string(),
+        terminal,
+        foreground,
+        expire,
+    })
+}
+
+fn unix_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 fn host_dir(dir: &Path) -> Option<()> {
