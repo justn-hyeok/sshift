@@ -1,6 +1,6 @@
 //! Herdr generation 1 framing, channel lifetime and display credit.
 use crate::agents::Agent;
-use crate::prediction::Preview;
+use crate::prediction::{Preview, CACHE_LOSSES};
 use crate::security::{permit_path, permitted, Until};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -224,6 +224,16 @@ impl Link {
 
     pub(super) fn take_passed(&mut self) -> u64 {
         std::mem::take(&mut self.passed)
+    }
+
+    pub(super) fn take_losses(&mut self) -> [u64; CACHE_LOSSES] {
+        let mut total = [0u64; CACHE_LOSSES];
+        for p in self.views.values_mut().filter_map(|v| v.preview.as_mut()) {
+            for (dst, src) in total.iter_mut().zip(p.take_losses()) {
+                *dst = dst.saturating_add(src);
+            }
+        }
+        total
     }
 
     pub(super) fn take_frames(&mut self) -> [u64; 9] {

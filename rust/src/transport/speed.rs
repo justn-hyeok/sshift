@@ -1,3 +1,4 @@
+use crate::prediction::CACHE_LOSSES;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -10,6 +11,7 @@ const WINDOW: Duration = Duration::from_secs(1);
 const CACHE: Duration = Duration::from_secs(1);
 const MAX_LOG: u64 = 1 << 20;
 const QUEUE: usize = 16;
+const FIELDS: usize = 22 + CACHE_LOSSES;
 const MODE: u32 = 0o600;
 const WORK_OVERLOAD: u64 = 16_000_000;
 const QUEUE_OVERLOAD: u64 = 50_000_000;
@@ -35,6 +37,7 @@ struct Win {
     remote_nonempty: u64,
     frames: [u64; 9],
     passed: u64,
+    losses: [u64; CACHE_LOSSES],
 }
 
 pub struct Speed {
@@ -46,7 +49,7 @@ pub struct Speed {
     last_read: Option<Instant>,
     local_since: Option<Instant>,
     remote_since: Option<Instant>,
-    tx: Option<SyncSender<[u64; 22]>>,
+    tx: Option<SyncSender<[u64; FIELDS]>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -127,7 +130,8 @@ impl Speed {
             || w.nonempty > QUEUE_OVERLOAD
             || w.remote_nonempty > QUEUE_OVERLOAD
             || w.suppressed != 0) as u64;
-        self.send([
+        let mut row = [0; FIELDS];
+        row[..22].copy_from_slice(&[
             epoch_now(),
             w.max_gap,
             w.bytes,
@@ -151,9 +155,11 @@ impl Speed {
             w.frames[8],
             w.passed,
         ]);
+        row[22..].copy_from_slice(&w.losses);
+        self.send(row);
     }
 
-    fn send(&mut self, row: [u64; 22]) {
+    fn send(&mut self, row: [u64; FIELDS]) {
         if self.tx.is_none() {
             let Some(p) = self.paths.clone() else {
                 return;
@@ -282,6 +288,17 @@ impl Speed {
         }
         self.roll(now);
     }
+
+    pub fn losses(&mut self, now: Instant, n: [u64; CACHE_LOSSES]) {
+        if !self.live(now) || n.iter().all(|&c| c == 0) {
+            return;
+        }
+        self.mark(now);
+        for (dst, src) in self.win.losses.iter_mut().zip(n) {
+            *dst = dst.saturating_add(src);
+        }
+        self.roll(now);
+    }
 }
 
 impl Drop for Speed {
@@ -375,36 +392,12 @@ fn append(p: &Paths, data: &[u8]) -> io::Result<()> {
     file.flush()
 }
 
-fn drain(rx: Receiver<[u64; 22]>, p: Paths) {
+fn drain(rx: Receiver<[u64; FIELDS]>, p: Paths) {
     while let Ok(r) = rx.recv() {
         if !allowed(&p) {
             continue;
         }
-        let line = format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            r[4],
-            r[5],
-            r[6],
-            r[7],
-            r[8],
-            r[9],
-            r[10],
-            r[11],
-            r[12],
-            r[13],
-            r[14],
-            r[15],
-            r[16],
-            r[17],
-            r[18],
-            r[19],
-            r[20],
-            r[21]
-        );
+        let line = r.map(|v| v.to_string()).join(" ") + "\n";
         let _ = append(&p, line.as_bytes());
     }
 }
@@ -448,9 +441,9 @@ mod tests {
             .lines()
             .map(|l| {
                 let cols: Vec<u64> = l.split(' ').map(|v| v.parse().unwrap()).collect();
-                assert_eq!(cols.len(), 22);
+                assert_eq!(cols.len(), FIELDS);
                 assert!(cols[0] >= 1_600_000_000);
-                cols[1..].to_vec()
+                cols[1..22].to_vec()
             })
             .collect()
     }
@@ -740,5 +733,20 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 5, 5, 6, 8, 8, 9, 4
             ]]
         );
+    }
+
+    #[test]
+    fn appends_cache_losses_last() {
+        let d = dir("losses");
+        let root = &d.0;
+        let t = Instant::now();
+        let mut s = Speed::new(Some(root.clone()));
+        s.losses(t, [1, 2, 3, 4, 5]);
+        s.losses(t + Duration::from_millis(10), [0, 1, 0, 0, 0]);
+        s.tick(t + WINDOW);
+        drop(s);
+        let log = fs::read_to_string(root.join("speed.log")).unwrap();
+        assert!(log.ends_with(" 0 1 3 3 4 5\n"), "{log}");
+        assert_eq!(rows(root).len(), 1);
     }
 }

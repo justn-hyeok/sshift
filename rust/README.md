@@ -87,7 +87,7 @@ one. Stopping leaves both files in place. For a recent stall, check the
 current file first, then the previous file if the time range crosses a rotation.
 
 Each row covers about one second of activity. Older builds write fields 1–8.
-Fields 9–12 were added in v0.2.4 and 13–22 in v0.2.5. Divide stored durations by 1,000,000
+Fields 9–12 were added in v0.2.4, 13–22 in v0.2.5 and 23–27 in v0.2.6. Divide stored durations by 1,000,000
 to read them in ms.
 
 1. Unix time in seconds
@@ -112,6 +112,11 @@ to read them in ms.
 20. Field 17 count where the screen layout wasn't recognized
 21. Field 17 count where no cached rows were available
 22. Input frames sent to terminals without a recognized agent, such as a shell
+23. Times cached rows were dropped because the screen layout or prompt height changed
+24. Times cached rows were dropped because the new screen didn't line up with them
+25. Times cached rows were dropped because sensitive text was detected
+26. Times cached rows were dropped by a resize, a permission change, a full queue or a control key such as Ctrl+O
+27. Cached rows removed at the size limit
 
 Frame counts cover typing, pastes and mouse events. They never include content.
 
@@ -249,8 +254,10 @@ direction in memory, whichever comes first. A wheel report moves the preview
 one cached row. Partial remote updates that match the movement keep the
 remaining offset until the host catches up or 600 ms elapse after the last
 gesture. Unseen rows require a remote response. A layout change, ambiguous
-scroll or detected sensitive text invalidates the cache. The speed log
-contains no cached rows.
+scroll or detected sensitive text invalidates the cache. Arrow keys, Tab
+and a dialog that hides the prompt pause wheel previews. The cached rows
+return only if most of the next recognized screen lines up with them. The speed
+log contains no cached rows.
 
 After a confirmed scroll, sshift prepares one-row moves from the current
 screen in either available direction and the corresponding return moves.
