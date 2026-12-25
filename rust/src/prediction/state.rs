@@ -120,6 +120,7 @@ mod tests {
             row: 6,
             text: text.to_owned(),
             hint: String::new(),
+            drawn_cursor: false,
         }
     }
 

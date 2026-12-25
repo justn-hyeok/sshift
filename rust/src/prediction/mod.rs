@@ -23,9 +23,18 @@ const MIN_LARGE_OVERLAP: usize = 2;
 const MAX_EDGE: usize = 3;
 const MAX_TAIL_EDIT: usize = 4;
 const MIN_STABLE_BODY: usize = 3;
+// Claude Code ignores one wheel step that reverses direction within this time.
+const WHEEL_REVERSAL: Duration = Duration::from_millis(1500);
 const GESTURE: Duration = Duration::from_millis(600);
 const WHEEL_PREVIEW_LIMIT: usize = 64 * 1024;
 const SEPARATOR_LIMIT: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+struct WheelTurn {
+    up: bool,
+    reversing: bool,
+    at: Instant,
+}
 
 #[derive(Default)]
 struct WheelPreview {
@@ -105,6 +114,17 @@ struct Frame {
     sync: bool,
     marker: Option<u16>,
     tail: u32,
+    margins: Option<(u16, u16)>,
+    // The rows the agent last asked the terminal to scroll.
+    scrolled: Option<(u16, u16)>,
+}
+
+// The CSI parameters are the raw bytes, so a pair must fit in eight of them.
+fn margins(params: u64) -> Option<(u16, u16)> {
+    let bytes = params.to_be_bytes();
+    let text = std::str::from_utf8(&bytes).ok()?.trim_start_matches('\0');
+    let (top, bottom) = text.split_once(';')?;
+    Some((top.parse().ok()?, bottom.parse().ok()?))
 }
 
 impl Frame {
@@ -135,6 +155,11 @@ impl Frame {
                 (Csi(n), 0x40..=0x7e) => {
                     if *n == 0x3f32303236 && matches!(b, b'h' | b'l') {
                         self.sync = b == b'h';
+                    }
+                    match b {
+                        b'r' => self.margins = margins(*n),
+                        b'S' | b'T' if self.margins.is_some() => self.scrolled = self.margins,
+                        _ => {}
                     }
                     Text
                 }
@@ -238,6 +263,58 @@ fn scroll_band(old: &[String], new: &[String]) -> Option<(usize, usize, usize)> 
     found
 }
 
+/// Finds how many rows the text moved up, or down if negative. Tolerates edited rows.
+fn best_shift(old: &[String], new: &[String]) -> Option<i32> {
+    let len = old.len().min(new.len());
+    let max = len.checked_sub(MIN_STABLE_BODY)?;
+    let mut best = (0, 0, false);
+    let mut tied = false;
+    for n in 0..=max {
+        for up in [true, false] {
+            if n == 0 && !up {
+                continue;
+            }
+            let (a, b) = if up {
+                (&old[n..len], &new[..len - n])
+            } else {
+                (&old[..len - n], &new[n..len])
+            };
+            let same = a
+                .iter()
+                .zip(b)
+                .filter(|(a, b)| a == b && !a.trim().is_empty())
+                .count();
+            if same > best.0 {
+                best = (same, n, up);
+                tied = false;
+            } else if same == best.0 {
+                tied = true;
+            }
+        }
+    }
+    let (same, n, up) = best;
+    let (a, b) = if up {
+        (&old[n..len], &new[..len - n])
+    } else {
+        (&old[..len - n], &new[n..len])
+    };
+    let filled = a
+        .iter()
+        .zip(b)
+        .filter(|(a, b)| !a.trim().is_empty() || !b.trim().is_empty())
+        .count();
+    let kept: Vec<String> = a
+        .iter()
+        .zip(b)
+        .filter(|(a, b)| a == b)
+        .map(|(a, _)| a.clone())
+        .collect();
+    if tied || same * 2 < filled || distinct_nonblank(&kept) < MIN_STABLE_BODY {
+        return None;
+    }
+    Some(if up { n as i32 } else { -(n as i32) })
+}
+
 #[derive(Clone, Copy)]
 enum NudgeReason {
     Outside,
@@ -278,6 +355,8 @@ pub(crate) struct Preview {
     lines: Vec<String>,
     region: Option<(u16, u16, u16)>,
     band: Option<(u16, u16)>,
+    // The band came from the agent's own scroll commands, not from comparing rows.
+    declared: bool,
     // Frames went unrecorded, so the next recorded one may be far from the cached rows.
     gap: bool,
     scroll: i32,
@@ -288,6 +367,7 @@ pub(crate) struct Preview {
     submit_hint: bool,
     painted_scroll: Option<i32>,
     gesture_until: Option<Instant>,
+    turn: Option<WheelTurn>,
     wheel_preview: WheelPreview,
     local_preview: LocalPreview,
     losses: [u64; CACHE_LOSSES],
@@ -316,6 +396,7 @@ impl Preview {
             lines: Vec::new(),
             region: None,
             band: None,
+            declared: false,
             gap: false,
             scroll: 0,
             outstanding: 0,
@@ -325,6 +406,7 @@ impl Preview {
             submit_hint: false,
             painted_scroll: None,
             gesture_until: None,
+            turn: None,
             wheel_preview: WheelPreview::default(),
             local_preview: LocalPreview::default(),
             losses: [0; CACHE_LOSSES],
@@ -587,15 +669,22 @@ impl Preview {
             self.drop_history(CacheLoss::Sensitive);
         }
         let s = self.parser.screen();
-        if !matches!(self.frame.control, Control::Text) || self.frame.sync || s.hide_cursor() {
+        if !matches!(self.frame.control, Control::Text)
+            || self.frame.sync
+            || !self.agent.shows_cursor(s)
+        {
             return out;
         }
         let Some(current) = self.agent.prompt(s, |t| self.allowed(t)) else {
+            // A repaint can arrive in pieces, with its marker in an earlier piece.
+            let marker = self.frame.marker;
             self.block();
+            self.frame.marker = marker;
             return out;
         };
         let repainted = self.frame.marker.take() == Some(current.first);
-        if self.prompt == Prompt::Blocked && !repainted {
+        // Claude Code redraws only the cells that changed, so its marker may never return.
+        if self.prompt == Prompt::Blocked && !repainted && !current.drawn_cursor {
             self.drop_gesture();
             return out;
         }
@@ -715,8 +804,17 @@ impl Preview {
         self.future_bytes = 0;
         self.transcript_fresh = false;
         self.band = None;
+        self.declared = false;
         self.drop_wheel_preview();
         self.drop_local_preview();
+    }
+
+    fn forget_past(&mut self) {
+        if !self.history.is_empty() {
+            self.count_loss(CacheLoss::Mismatch);
+        }
+        self.history.clear();
+        self.history_bytes = 0;
     }
 
     fn moving_band(&self) -> (usize, usize) {
@@ -807,11 +905,121 @@ impl Preview {
             && self.transcript[from..from + overlap] == current[to..to + overlap]
     }
 
+    fn move_up(&mut self, n: usize, start: usize, band_end: usize, current: &[Vec<u8>]) {
+        let incoming = &current[band_end - n..band_end];
+        let k = self.future.len().min(n);
+        if (0..k).all(|i| self.future[i] == incoming[i]) {
+            for _ in 0..k {
+                if let Some(row) = self.future.pop_front() {
+                    self.future_bytes -= row.len();
+                }
+            }
+        } else {
+            self.forget_future();
+        }
+        for row in std::mem::take(&mut self.transcript)
+            .into_iter()
+            .skip(start)
+            .take(n)
+        {
+            self.push_history(row);
+        }
+    }
+
+    fn move_down(&mut self, n: usize, start: usize, band_end: usize, current: &[Vec<u8>]) {
+        let h = self.history.len();
+        let k = h.min(n);
+        let incoming = &current[start..start + n];
+        if (0..k).all(|i| self.history[h - k + i] == incoming[n - k + i]) {
+            for _ in 0..k {
+                if let Some(row) = self.history.pop_back() {
+                    self.history_bytes -= row.len();
+                }
+            }
+        } else {
+            self.forget_past();
+        }
+        for row in std::mem::take(&mut self.transcript)
+            .into_iter()
+            .skip(start)
+            .take(band_end - start)
+            .rev()
+            .take(n)
+        {
+            self.push_future_front(row);
+        }
+    }
+
+    // Claude Code scrolls a fixed set of rows between a sticky header and its status lines.
+    fn record_declared(
+        &mut self,
+        (start, end): (usize, usize),
+        lines: &[String],
+        current: &[Vec<u8>],
+        gap: bool,
+    ) -> Option<i32> {
+        let band = Some((start as u16, end as u16));
+        let before = self.band.filter(|_| self.declared);
+        if before.is_none() || before.map(|b| b.0) != band.map(|b| b.0) {
+            self.clear_caches(CacheLoss::Layout);
+        }
+        let to = before.map_or(end, |b| end.min(b.1.into()));
+        let moved = best_shift(&self.lines[start..to], &lines[start..to]);
+        if let Some(moved) = moved {
+            let n = moved.unsigned_abs() as usize;
+            let (old, new) = if moved > 0 {
+                (start + n, start)
+            } else {
+                (start, start + n)
+            };
+            let kept = to - start - n;
+            let same = |i: usize| {
+                self.lines[old + i] == lines[new + i]
+                    && (!gap || self.transcript[old + i] == current[new + i])
+            };
+            // Cached rows join the screen only at its edges, so those must be unedited.
+            let top = (0..MIN_STABLE_BODY).all(same);
+            let bottom = (kept - MIN_STABLE_BODY..kept).all(same);
+            if moved > 0 {
+                self.move_up(n, start, to, current);
+            } else if moved < 0 {
+                self.move_down(n, start, to, current);
+            }
+            if !top {
+                self.forget_past();
+            }
+            if !bottom || (before.is_some() && before != band) {
+                self.forget_future();
+            }
+        } else {
+            self.clear_caches(CacheLoss::Mismatch);
+        }
+        self.band = band;
+        self.declared = true;
+        moved
+    }
+
+    // The last scrolling row can hold a "jump to bottom" button, so leave it still.
+    fn declared_band(&mut self, height: u16) -> Option<(usize, usize)> {
+        let known = self.band.filter(|_| self.declared);
+        if self.agent != Agent::Claude {
+            return None;
+        }
+        self.frame
+            .scrolled
+            .take()
+            .and_then(|(top, bottom)| Some((top.checked_sub(1)?, bottom.checked_sub(1)?)))
+            .or(known)
+            .filter(|(start, end)| *end < height && start + MIN_STABLE_BODY as u16 <= *end)
+            .map(|(start, end)| (start.into(), end.into()))
+    }
+
     fn record(&mut self, first: u16) -> Option<i32> {
         let gap = std::mem::take(&mut self.gap);
+        let end = first.saturating_sub(1);
+        let declared = self.declared_band(end);
         let s = self.parser.screen();
         let (rows, cols) = s.size();
-        let end = first.saturating_sub(1);
         if end < 2 {
             self.drop_history(CacheLoss::Layout);
             return None;
@@ -843,8 +1051,17 @@ impl Preview {
         if self.region != Some(ident) {
             self.clear_caches(CacheLoss::Layout);
             self.region = Some(ident);
+            if let Some((start, end)) = declared {
+                self.band = Some((start as u16, end as u16));
+                self.declared = true;
+            }
             self.set_transcript(current, lines, separator);
             return None;
+        }
+        if let Some(band) = declared {
+            let moved = self.record_declared(band, &lines, &current, gap);
+            self.set_transcript(current, lines, separator);
+            return moved;
         }
         if gap && !self.adjoins(&lines, &current) {
             self.clear_caches(CacheLoss::Mismatch);
@@ -871,52 +1088,13 @@ impl Preview {
         }
         if let Some((n, start, band_end)) = forward {
             self.apply_band((start, band_end));
-            let incoming = &current[band_end - n..band_end];
-            let k = self.future.len().min(n);
-            if (0..k).all(|i| self.future[i] == incoming[i]) {
-                for _ in 0..k {
-                    if let Some(row) = self.future.pop_front() {
-                        self.future_bytes -= row.len();
-                    }
-                }
-            } else {
-                self.forget_future();
-            }
-            for row in std::mem::take(&mut self.transcript)
-                .into_iter()
-                .skip(start)
-                .take(n)
-            {
-                self.push_history(row);
-            }
+            self.move_up(n, start, band_end, &current);
             self.set_transcript(current, lines, separator);
             return Some(n as i32);
         }
         if let Some((n, start, band_end)) = reverse {
             self.apply_band((start, band_end));
-            let h = self.history.len();
-            let k = h.min(n);
-            let incoming = &current[start..start + n];
-            if (0..k).all(|i| self.history[h - k + i] == incoming[n - k + i]) {
-                for _ in 0..k {
-                    if let Some(row) = self.history.pop_back() {
-                        self.history_bytes -= row.len();
-                    }
-                }
-            } else {
-                self.count_loss(CacheLoss::Mismatch);
-                self.history.clear();
-                self.history_bytes = 0;
-            }
-            for row in std::mem::take(&mut self.transcript)
-                .into_iter()
-                .skip(start)
-                .take(band_end - start)
-                .rev()
-                .take(n)
-            {
-                self.push_future_front(row);
-            }
+            self.move_down(n, start, band_end, &current);
             self.set_transcript(current, lines, separator);
             return Some(-(n as i32));
         }
@@ -1361,6 +1539,7 @@ mod extra_tests {
             row: 3,
             text: String::new(),
             hint: String::new(),
+            drawn_cursor: false,
         });
         p.transcript = vec![vec![b'x'; 40_000], vec![b'y'; 40_000]];
         p.push_history(vec![b'z'; 40_000]);

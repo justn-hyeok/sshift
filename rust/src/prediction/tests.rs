@@ -419,6 +419,9 @@ fn trusted_scroll_uses_history_and_does_not_leak_after_block() {
 fn stale_composer_cannot_rearm_preview() {
     for (agent, marker) in [("codex", "›"), ("claude", "❯"), ("agy", ">")] {
         for change in ["\x1b[2;1HPIN:\x1b[4;3H", "\x1b[8;1Hdialog", "\x1b[?25l"] {
+            if agent == "claude" && change == "\x1b[?25l" {
+                continue; // Claude Code always hides the cursor.
+            }
             let mut p = Preview::new(Agent::named(agent).unwrap(), "auto", 10, 80);
             p.screen(&prompt(agent, ""));
             p.screen(change.as_bytes());
@@ -1688,4 +1691,228 @@ fn cache_losses_are_counted_by_reason_only_when_rows_were_cached() {
         p.push_history(b"x".to_vec());
     }
     assert_eq!(p.take_losses(), [0, 0, 0, 0, 2]);
+}
+
+// The shapes below follow Claude Code's fullscreen renderer: the cursor stays hidden, the
+// composer shows an inverse cell, and only changed cells are redrawn.
+const FULL_ROWS: u16 = 24;
+const FULL_COLS: u16 = 60;
+const BUTTON: &str = " Jump to bottom (click) ";
+
+struct Fullscreen {
+    top: usize,
+    header: &'static str,
+}
+
+impl Fullscreen {
+    fn paint(&self, composer: &str) -> Vec<u8> {
+        let mut out = format!("\x1b[?2026h\x1b[?25l\x1b[2J\x1b[1;1H{}", self.header);
+        for i in 0..14 {
+            out.push_str(&format!("\x1b[{};1H  line {}", i + 2, self.top + i));
+        }
+        let rule = "─".repeat(FULL_COLS.into());
+        out.push_str(&format!(
+            "\x1b[17;1H* Working (1s)\x1b[18;1Hstatus\x1b[20;1H{rule}\x1b[21;1H❯\u{a0}{composer}\x1b[22;1H{rule}\
+             \x1b[23;1H  bypass permissions on · 2 tasks\x1b[24;1H\x1b[21;3H\x1b[?2026l"
+        ));
+        out.into_bytes()
+    }
+
+    fn scroll(&mut self, up: bool, button: bool) -> Vec<u8> {
+        self.top = if up { self.top - 1 } else { self.top + 1 };
+        let (cmd, row, line) = if up {
+            ("1T", 2, self.top)
+        } else {
+            ("1S", 15, self.top + 13)
+        };
+        // Scrolling carries the old button along, so the agent repaints that row.
+        let mut tail = format!("\x1b[14;1H\x1b[K  line {}", self.top + 12);
+        if button {
+            tail.push_str(&format!("\x1b[15;20H\x1b[K{BUTTON}"));
+        }
+        format!(
+            "\x1b[?2026h\x1b[H\x1b[2;15r\x1b[{cmd}\x1b[r\x1b[H\x1b[{row};1H\x1b[K  line {line}{tail}\x1b[24;1H\x1b[21;3H\x1b[?2026l"
+        )
+        .into_bytes()
+    }
+}
+
+fn fullscreen() -> (Preview, Parser, Fullscreen) {
+    let mut p = Preview::new(Agent::Claude, "auto", FULL_ROWS, FULL_COLS);
+    let mut term = Parser::new(FULL_ROWS, FULL_COLS, 0);
+    let view = Fullscreen {
+        top: 100,
+        header: "",
+    };
+    term.process(&p.screen(&view.paint("\x1b[7m \x1b[27m")));
+    assert!(p.recognized());
+    (p, term, view)
+}
+
+fn assert_restored(p: &Preview, term: &Parser) {
+    assert!(!p.restoring());
+    assert_eq!(
+        term.screen().contents_formatted(),
+        p.parser.screen().contents_formatted()
+    );
+}
+
+fn band_rows(term: &Parser) -> Vec<String> {
+    (1..14)
+        .map(|r| cells(term.screen(), r, 0, FULL_COLS).trim_end().to_owned())
+        .collect()
+}
+
+fn lines_from(top: usize) -> Vec<String> {
+    (top..top + 13).map(|i| format!("  line {i}")).collect()
+}
+
+const UP: &[u8] = b"\x1b[<64;5;5M";
+const DOWN: &[u8] = b"\x1b[<65;5;5M";
+
+#[test]
+fn drawn_cursor_typing_moves_the_inverse_cell_and_restores_exactly() {
+    for composer in [
+        "\x1b[7m \x1b[27m",
+        "",
+        "\x1b[2mMessage the agent…\x1b[22m",
+        "\x1b[7mM\x1b[27;2message the agent…\x1b[22m",
+    ] {
+        let mut p = Preview::new(Agent::Claude, "auto", FULL_ROWS, FULL_COLS);
+        let mut term = Parser::new(FULL_ROWS, FULL_COLS, 0);
+        let view = Fullscreen { top: 1, header: "" };
+        term.process(&p.screen(&view.paint(composer)));
+        assert!(p.recognized(), "{composer}");
+        for key in ["h", "한", "i"] {
+            term.process(&p.key(key.as_bytes()));
+        }
+        let s = term.screen();
+        assert_eq!(cells(s, 20, 0, FULL_COLS).trim_end(), "❯\u{a0}h한i");
+        assert!(s.cell(20, 6).unwrap().inverse());
+        assert!(!s.cell(20, 5).unwrap().inverse());
+        term.process(&p.key(b"\x7f"));
+        let s = term.screen();
+        assert_eq!(cells(s, 20, 0, FULL_COLS).trim_end(), "❯\u{a0}h한");
+        assert!(s.cell(20, 5).unwrap().inverse());
+        term.process(&p.clear());
+        assert_restored(&p, &term);
+    }
+}
+
+#[test]
+fn drawn_cursor_inside_text_is_not_a_placeholder() {
+    let view = Fullscreen { top: 1, header: "" };
+    for composer in ["\x1b[7ma\x1b[27m", "\x1b[7ma\x1b[27mbc", "abc"] {
+        let mut p = Preview::new(Agent::Claude, "auto", FULL_ROWS, FULL_COLS);
+        p.screen(&view.paint(composer));
+        assert!(!p.recognized(), "{composer}");
+    }
+}
+
+#[test]
+fn hidden_cursor_still_blocks_other_agents() {
+    for agent in ["codex", "agy"] {
+        let mut p = Preview::new(Agent::named(agent).unwrap(), "auto", 10, 80);
+        let mut frame = b"\x1b[?25l".to_vec();
+        frame.extend(prompt(agent, ""));
+        p.screen(&frame);
+        assert!(!p.recognized(), "{agent}");
+    }
+}
+
+#[test]
+fn drawn_cursor_prompt_returns_without_a_marker_repaint() {
+    let (mut p, mut term, _) = fullscreen();
+    term.process(&p.key(b"\x1b[200~"));
+    term.process(&p.key(b"\x1b[200~"));
+    assert!(!p.recognized());
+    term.process(
+        &p.screen(b"\x1b[?2026h\x1b[21;3H\x1b[7m \x1b[27m\x1b[24;1H\x1b[21;3H\x1b[?2026l"),
+    );
+    assert!(p.recognized());
+    assert!(!p.key(b"a").is_empty());
+}
+
+#[test]
+fn split_first_paint_recognizes_an_idle_composer() {
+    let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+    p.screen("\x1b[3;1H────────\x1b[4;1H› Ask Codex to do anything\x1b[4;3H".as_bytes());
+    assert!(!p.recognized());
+    p.screen("\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;3H".as_bytes());
+    assert!(p.recognized());
+}
+
+#[test]
+fn declared_scroll_previews_the_rows_the_agent_shows_next() {
+    let (mut p, mut term, mut view) = fullscreen();
+    for _ in 0..5 {
+        term.process(&p.screen(&view.scroll(false, false)));
+    }
+    assert_eq!(p.history.len(), 5);
+    for i in 1..=4 {
+        term.process(&p.key(UP));
+        assert_eq!(band_rows(&term), lines_from(view.top - 1), "up {i}");
+        term.process(&p.screen(&view.scroll(true, i > 1)));
+        assert_restored(&p, &term);
+        assert_eq!(band_rows(&term), lines_from(view.top), "up {i}");
+    }
+    assert_eq!((p.history.len(), p.future.len()), (1, 4));
+
+    // The agent drops the first step after a quick change of direction.
+    term.process(&p.key(DOWN));
+    assert_eq!(band_rows(&term), lines_from(view.top));
+    for i in 1..=2 {
+        term.process(&p.key(DOWN));
+        assert_eq!(band_rows(&term), lines_from(view.top + 1), "down {i}");
+        term.process(&p.screen(&view.scroll(false, true)));
+        assert_restored(&p, &term);
+    }
+    // A step back in the first direction counts, even right after the dropped one.
+    term.process(&p.key(UP));
+    assert_eq!(band_rows(&term), lines_from(view.top));
+    term.process(&p.key(DOWN));
+    assert_eq!(band_rows(&term), lines_from(view.top + 1));
+}
+
+#[test]
+fn declared_scroll_survives_a_new_header_and_live_rows() {
+    let (mut p, _, mut view) = fullscreen();
+    for i in 0..4 {
+        p.screen(&view.scroll(false, false));
+        p.screen(format!("\x1b[1;1H\x1b[K❯ question {i}\x1b[7;1H\x1b[K  running {i}\x1b[17;1H* Working ({i}s)\x1b[21;3H").as_bytes());
+    }
+    assert_eq!(p.history.len(), 4);
+    assert!(p.future.is_empty());
+}
+
+#[test]
+fn declared_scroll_forgets_rows_when_the_edge_or_page_changes() {
+    let (mut p, _, mut view) = fullscreen();
+    p.screen(&view.scroll(false, false));
+    p.screen(&view.scroll(false, false));
+    assert_eq!(p.history.len(), 2);
+    p.screen(b"\x1b[2;1H\x1b[K  edited\x1b[21;3H");
+    assert_eq!(p.history.len(), 0);
+
+    p.screen(&view.scroll(false, false));
+    assert_eq!(p.history.len(), 1);
+    let page = Fullscreen {
+        top: 900,
+        header: "",
+    };
+    p.screen(&page.paint("\x1b[7m \x1b[27m"));
+    assert_eq!((p.history.len(), p.future.len()), (0, 0));
+}
+
+#[test]
+fn best_shift_needs_one_clear_answer() {
+    let rows = |r: std::ops::Range<usize>| r.map(|i| format!("L{i}")).collect::<Vec<_>>();
+    assert_eq!(best_shift(&rows(0..12), &rows(0..12)), Some(0));
+    assert_eq!(best_shift(&rows(0..12), &rows(4..16)), Some(4));
+    assert_eq!(best_shift(&rows(4..16), &rows(0..12)), Some(-4));
+    assert_eq!(best_shift(&rows(0..12), &rows(50..62)), None);
+    assert_eq!(best_shift(&rows(0..12), &rows(10..22)), None);
+    assert_eq!(best_shift(&rows(0..2), &rows(0..2)), None);
+    let same = vec!["same".to_owned(); 12];
+    assert_eq!(best_shift(&same, &same), None);
 }

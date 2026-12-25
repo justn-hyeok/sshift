@@ -27,6 +27,8 @@ pub(crate) struct Draft {
     pub(crate) row: u16,
     pub(crate) text: String,
     pub(crate) hint: String,
+    // The agent hides the terminal cursor and draws its own as an inverse cell.
+    pub(crate) drawn_cursor: bool,
 }
 
 pub(crate) fn cells(screen: &Screen, row: u16, start: u16, end: u16) -> String {
@@ -61,10 +63,15 @@ impl Agent {
         }
     }
 
+    // Claude Code keeps the real cursor hidden, but still parks it in the composer.
+    pub(crate) fn shows_cursor(self, s: &Screen) -> bool {
+        self == Self::Claude || !s.hide_cursor()
+    }
+
     pub(crate) fn prompt(self, s: &Screen, allowed: impl Fn(&str) -> bool) -> Option<Draft> {
         let (y, x) = s.cursor_position();
         let (rows, cols) = s.size();
-        if y == 0 || y + 1 >= rows || x < 2 || x >= cols || s.hide_cursor() {
+        if y == 0 || y + 1 >= rows || x < 2 || x >= cols || !self.shows_cursor(s) {
             return None;
         }
         let row = |i| cells(s, i, 0, cols);
@@ -104,7 +111,7 @@ impl Agent {
         let placeholder = x == 2
             && match self {
                 Self::Codex => codex::placeholder(&hint),
-                Self::Claude => claude::placeholder(&hint),
+                Self::Claude => claude::placeholder(&hint) || claude::dimmed(s, y, x),
                 Self::Agy => agy::placeholder(&layout, &hint),
             };
         if !hint.is_empty() && !placeholder {
@@ -120,6 +127,7 @@ impl Agent {
             row: y,
             text,
             hint,
+            drawn_cursor: s.hide_cursor(),
         })
     }
 }
