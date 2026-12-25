@@ -87,7 +87,7 @@ one. Stopping leaves both files in place. For a recent stall, check the
 current file first, then the previous file if the time range crosses a rotation.
 
 Each row covers about one second of activity. Older builds write fields 1–8.
-Fields 9–12 were added in v0.2.4, 13–22 in v0.2.5 and 23–27 after v0.2.5. Divide stored durations by 1,000,000
+Fields 9–12 were added in v0.2.4, 13–22 in v0.2.5 and 23–27 in v0.2.6. Divide stored durations by 1,000,000
 to read them in ms.
 
 1. Unix time in seconds
