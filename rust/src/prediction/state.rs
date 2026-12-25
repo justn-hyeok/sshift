@@ -121,6 +121,7 @@ mod tests {
             text: text.to_owned(),
             hint: String::new(),
             drawn_cursor: false,
+            focused: true,
         }
     }
 

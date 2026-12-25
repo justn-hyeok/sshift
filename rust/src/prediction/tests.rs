@@ -1774,8 +1774,6 @@ const DOWN: &[u8] = b"\x1b[<65;5;5M";
 fn drawn_cursor_typing_moves_the_inverse_cell_and_restores_exactly() {
     for composer in [
         "\x1b[7m \x1b[27m",
-        "",
-        "\x1b[2mMessage the agent…\x1b[22m",
         "\x1b[7mM\x1b[27;2message the agent…\x1b[22m",
     ] {
         let mut p = Preview::new(Agent::Claude, "auto", FULL_ROWS, FULL_COLS);
@@ -1915,4 +1913,50 @@ fn best_shift_needs_one_clear_answer() {
     assert_eq!(best_shift(&rows(0..2), &rows(0..2)), None);
     let same = vec!["same".to_owned(); 12];
     assert_eq!(best_shift(&same, &same), None);
+}
+
+#[test]
+fn keys_stay_unseen_until_the_composer_draws_its_cursor() {
+    for composer in ["", "\x1b[2mMessage the agent…\x1b[22m"] {
+        let mut p = Preview::new(Agent::Claude, "auto", FULL_ROWS, FULL_COLS);
+        let mut term = Parser::new(FULL_ROWS, FULL_COLS, 0);
+        let view = Fullscreen { top: 1, header: "" };
+        term.process(&p.screen(&view.paint(composer)));
+        assert!(p.recognized());
+        for key in [b"a", b"b"] {
+            assert!(p.key(key).is_empty());
+        }
+        let echo = |text: &str, col: u16| {
+            format!("\x1b[?2026h\x1b[21;3H{text}\x1b[7m \x1b[27m\x1b[K\x1b[21;{col}H\x1b[?2026l")
+        };
+        term.process(&p.screen(echo("a", 4).as_bytes()));
+        assert!(p.key(b"c").is_empty());
+        term.process(&p.screen(echo("abc", 6).as_bytes()));
+        term.process(&p.key(b"d"));
+        let row = cells(term.screen(), 20, 0, FULL_COLS);
+        assert_eq!(row.trim_end(), "❯\u{a0}abcd");
+    }
+}
+
+#[test]
+fn moved_or_absurd_scroll_regions_are_safe() {
+    let (mut p, _, _) = fullscreen();
+    for region in ["2;8", "12;18", "2;18", "65535;5", "5;2", "1;65535", "0;0"] {
+        p.screen(
+            format!("\x1b[{region}r\x1b[1S\x1b[r\x1b[13;1H\x1b[K{region}\x1b[21;3H").as_bytes(),
+        );
+        p.key(UP);
+        p.key(DOWN);
+    }
+    let view = Fullscreen { top: 1, header: "" };
+    p.screen(&view.paint("\x1b[7m \x1b[27m"));
+    assert!(p.recognized());
+}
+
+#[test]
+fn resize_forgets_a_pending_scroll_region() {
+    let (mut p, _, _) = fullscreen();
+    p.screen(b"\x1b[?2026h\x1b[2;8r\x1b[1S\x1b[r");
+    p.resize(FULL_ROWS, FULL_COLS);
+    assert!(p.frame.scrolled.is_none());
 }

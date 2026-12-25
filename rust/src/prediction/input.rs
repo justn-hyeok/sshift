@@ -281,6 +281,12 @@ impl Preview {
             out.extend(self.clear());
             return out;
         }
+        if self.draft.as_ref().is_some_and(|d| !d.focused) {
+            // Track the keys unseen, so that later previews start from the right text.
+            n[5] = n[5].saturating_add(1);
+            out.extend(self.clear());
+            return out;
+        }
         if !text.is_empty() {
             let shown = self.show(Some(text));
             if !shown.is_empty() {

@@ -470,6 +470,7 @@ impl Preview {
         self.transcript.clear();
         self.lines.clear();
         self.region = None;
+        self.frame.scrolled = None;
         self.drop_gesture();
     }
 
@@ -676,8 +677,12 @@ impl Preview {
             return out;
         }
         let Some(current) = self.agent.prompt(s, |t| self.allowed(t)) else {
-            // A repaint can arrive in pieces, with its marker in an earlier piece.
-            let marker = self.frame.marker;
+            if s.hide_cursor() {
+                self.pause_history();
+                return out;
+            }
+            // The first paint can arrive in pieces, with its marker in an earlier piece.
+            let marker = self.frame.marker.filter(|_| self.region.is_none());
             self.block();
             self.frame.marker = marker;
             return out;
@@ -959,8 +964,10 @@ impl Preview {
         gap: bool,
     ) -> Option<i32> {
         let band = Some((start as u16, end as u16));
-        let before = self.band.filter(|_| self.declared);
-        if before.is_none() || before.map(|b| b.0) != band.map(|b| b.0) {
+        let before = self
+            .band
+            .filter(|b| self.declared && usize::from(b.0) == start);
+        if before.is_none() {
             self.clear_caches(CacheLoss::Layout);
         }
         let to = before.map_or(end, |b| end.min(b.1.into()));
@@ -1010,7 +1017,9 @@ impl Preview {
             .take()
             .and_then(|(top, bottom)| Some((top.checked_sub(1)?, bottom.checked_sub(1)?)))
             .or(known)
-            .filter(|(start, end)| *end < height && start + MIN_STABLE_BODY as u16 <= *end)
+            .filter(|(start, end)| {
+                *end < height && end.saturating_sub(*start) >= MIN_STABLE_BODY as u16
+            })
             .map(|(start, end)| (start.into(), end.into()))
     }
 
@@ -1540,6 +1549,7 @@ mod extra_tests {
             text: String::new(),
             hint: String::new(),
             drawn_cursor: false,
+            focused: true,
         });
         p.transcript = vec![vec![b'x'; 40_000], vec![b'y'; 40_000]];
         p.push_history(vec![b'z'; 40_000]);

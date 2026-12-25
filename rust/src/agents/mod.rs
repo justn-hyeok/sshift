@@ -29,6 +29,8 @@ pub(crate) struct Draft {
     pub(crate) hint: String,
     // The agent hides the terminal cursor and draws its own as an inverse cell.
     pub(crate) drawn_cursor: bool,
+    // Without a cursor of either kind, keys may be going to another field.
+    pub(crate) focused: bool,
 }
 
 pub(crate) fn cells(screen: &Screen, row: u16, start: u16, end: u16) -> String {
@@ -128,6 +130,7 @@ impl Agent {
             text,
             hint,
             drawn_cursor: s.hide_cursor(),
+            focused: !s.hide_cursor() || s.cell(y, x)?.inverse(),
         })
     }
 }
