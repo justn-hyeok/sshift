@@ -19,9 +19,28 @@ fn sgr_coord(data: &[u8]) -> Option<(u16, &[u8])> {
 
 // Other control keys can make the agent redraw rows that already scrolled away.
 fn keeps_history(mut input: &[u8]) -> bool {
-    const KEYS: [&[u8]; 12] = [
-        b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD",
-        b"\x1b[Z", b"\t", b"\r", b"\x7f",
+    const KEYS: &[&[u8]] = &[
+        b"\x1b[A",
+        b"\x1b[B",
+        b"\x1b[C",
+        b"\x1b[D",
+        b"\x1bOA",
+        b"\x1bOB",
+        b"\x1bOC",
+        b"\x1bOD",
+        b"\x1b[Z",
+        b"\t",
+        b"\r",
+        b"\x7f",
+        // Move by word, insert a line break, and paste.
+        b"\x1b[1;3C",
+        b"\x1b[1;3D",
+        b"\x1bb",
+        b"\x1bf",
+        b"\x1b\r",
+        b"\x1b[13;2u",
+        b"\x1b[200~",
+        b"\x1b[201~",
     ];
     while let Some(&first) = input.first() {
         input = match KEYS.iter().find_map(|k| input.strip_prefix(*k)) {

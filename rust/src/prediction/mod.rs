@@ -263,6 +263,33 @@ fn scroll_band(old: &[String], new: &[String]) -> Option<(usize, usize, usize)> 
     found
 }
 
+/// Compares formatted rows as they appear. An agent may write a space or skip the cell.
+fn same_look(a: &[u8], b: &[u8], cols: u16) -> bool {
+    if a == b {
+        return true;
+    }
+    let row = |bytes: &[u8]| {
+        let mut p = Parser::new(1, cols, 0);
+        p.process(bytes);
+        p
+    };
+    let (a, b) = (row(a), row(b));
+    (0..cols).all(|x| {
+        let (Some(a), Some(b)) = (a.screen().cell(0, x), b.screen().cell(0, x)) else {
+            return false;
+        };
+        let blank = |c: &vt100::Cell| c.contents().trim().is_empty() && !c.is_wide_continuation();
+        let shape = |c: &vt100::Cell| (c.bgcolor(), c.inverse(), c.underline());
+        let ink = |c: &vt100::Cell| (c.fgcolor(), c.bold(), c.dim(), c.italic());
+        shape(a) == shape(b)
+            && if blank(a) && blank(b) && !a.inverse() && !a.underline() {
+                true
+            } else {
+                a.contents() == b.contents() && ink(a) == ink(b)
+            }
+    })
+}
+
 /// Finds how many rows the text moved up, or down if negative. Tolerates edited rows.
 fn best_shift(old: &[String], new: &[String]) -> Option<i32> {
     let len = old.len().min(new.len());
@@ -893,6 +920,7 @@ impl Preview {
     // Chance matches at the edges are common after a gap. Require most of the
     // moving rows, including their styles, to line up.
     fn adjoins(&self, lines: &[String], current: &[Vec<u8>]) -> bool {
+        let cols = self.parser.screen().size().1;
         let old = &self.lines;
         let same = old.iter().zip(lines).take_while(|(a, b)| a == b).count();
         let (from, to, overlap, span) = if same == lines.len() || self.inplace_keep(lines).is_some()
@@ -907,13 +935,17 @@ impl Preview {
         };
         overlap * 2 >= span
             && distinct_nonblank(&old[from..from + overlap]) >= MIN_STABLE_BODY
-            && self.transcript[from..from + overlap] == current[to..to + overlap]
+            && self.transcript[from..from + overlap]
+                .iter()
+                .zip(&current[to..to + overlap])
+                .all(|(a, b)| same_look(a, b, cols))
     }
 
     fn move_up(&mut self, n: usize, start: usize, band_end: usize, current: &[Vec<u8>]) {
+        let cols = self.parser.screen().size().1;
         let incoming = &current[band_end - n..band_end];
         let k = self.future.len().min(n);
-        if (0..k).all(|i| self.future[i] == incoming[i]) {
+        if (0..k).all(|i| same_look(&self.future[i], &incoming[i], cols)) {
             for _ in 0..k {
                 if let Some(row) = self.future.pop_front() {
                     self.future_bytes -= row.len();
@@ -932,10 +964,11 @@ impl Preview {
     }
 
     fn move_down(&mut self, n: usize, start: usize, band_end: usize, current: &[Vec<u8>]) {
+        let cols = self.parser.screen().size().1;
         let h = self.history.len();
         let k = h.min(n);
         let incoming = &current[start..start + n];
-        if (0..k).all(|i| self.history[h - k + i] == incoming[n - k + i]) {
+        if (0..k).all(|i| same_look(&self.history[h - k + i], &incoming[n - k + i], cols)) {
             for _ in 0..k {
                 if let Some(row) = self.history.pop_back() {
                     self.history_bytes -= row.len();
@@ -980,9 +1013,10 @@ impl Preview {
                 (start, start + n)
             };
             let kept = to - start - n;
+            let cols = self.parser.screen().size().1;
             let same = |i: usize| {
                 self.lines[old + i] == lines[new + i]
-                    && (!gap || self.transcript[old + i] == current[new + i])
+                    && (!gap || same_look(&self.transcript[old + i], &current[new + i], cols))
             };
             // Cached rows join the screen only at its edges, so those must be unedited.
             let top = (0..MIN_STABLE_BODY).all(same);

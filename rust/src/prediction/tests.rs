@@ -1527,7 +1527,17 @@ fn tall_display(lines: &[String]) -> Parser {
 
 #[test]
 fn navigation_keys_keep_scroll_cache() {
-    for key in ["\x1b[A", "\x1bOB", "\t", "\x1b[Z", "\x1b"] {
+    for key in [
+        "\x1b[A",
+        "\x1bOB",
+        "\t",
+        "\x1b[Z",
+        "\x1b",
+        "\x1b[1;3D",
+        "\x1bf",
+        "\x1b[13;2u",
+        "\x1b[200~a b\x1b[201~",
+    ] {
         let case = EdgeCase::Header;
         let mut p = prime_tall(case);
         // The second key arrives before the remote repaints the prompt.
@@ -1959,4 +1969,38 @@ fn resize_forgets_a_pending_scroll_region() {
     p.screen(b"\x1b[?2026h\x1b[2;8r\x1b[1S\x1b[r");
     p.resize(FULL_ROWS, FULL_COLS);
     assert!(p.frame.scrolled.is_none());
+}
+
+#[test]
+fn rows_that_look_the_same_match_however_they_were_written() {
+    let same = |a: &str, b: &str| same_look(a.as_bytes(), b.as_bytes(), 20);
+    assert!(same("a b", "a\x1b[Cb"));
+    assert!(same("a   b  ", "a\x1b[3Cb"));
+    assert!(same("\x1b[31ma b", "\x1b[31ma\x1b[Cb"));
+    assert!(same("한 글", "한\x1b[C글"));
+    assert!(!same("a b", "a c"));
+    assert!(!same("a", "\x1b[31ma"));
+    assert!(!same("a", "\x1b[2ma"));
+    assert!(!same("\x1b[44ma b", "\x1b[44ma\x1b[Cb"));
+    assert!(!same("\x1b[4ma b", "\x1b[4ma\x1b[Cb"));
+    assert!(!same("\x1b[7ma b", "\x1b[7ma\x1b[Cb"));
+}
+
+#[test]
+fn declared_scroll_keeps_rows_the_agent_rewrites_with_skipped_cells() {
+    let (mut p, mut term, mut view) = fullscreen();
+    for _ in 0..5 {
+        term.process(&p.screen(&view.scroll(false, false)));
+    }
+    let skipped = |frame: Vec<u8>| {
+        let text = String::from_utf8(frame).unwrap();
+        text.replace("line ", "line\x1b[C").into_bytes()
+    };
+    for i in 1..=5 {
+        term.process(&p.key(UP));
+        assert_eq!(band_rows(&term), lines_from(view.top - 1), "up {i}");
+        term.process(&p.screen(&skipped(view.scroll(true, false))));
+        assert_restored(&p, &term);
+    }
+    assert_eq!((p.history.len(), p.future.len()), (0, 5));
 }
