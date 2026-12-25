@@ -17,6 +17,24 @@ fn sgr_coord(data: &[u8]) -> Option<(u16, &[u8])> {
     }
 }
 
+// Other control keys can make the agent redraw rows that already scrolled away.
+fn keeps_history(mut input: &[u8]) -> bool {
+    const KEYS: [&[u8]; 12] = [
+        b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD",
+        b"\x1b[Z", b"\t", b"\r", b"\x7f",
+    ];
+    while let Some(&first) = input.first() {
+        input = match KEYS.iter().find_map(|k| input.strip_prefix(*k)) {
+            Some(rest) => rest,
+            // A lone Esc, or Esc before another key. Other sequences are not listed above.
+            None if first == 0x1b && matches!(input.get(1), None | Some(0x1b)) => &input[1..],
+            None if first >= b' ' => &input[1..],
+            None => return false,
+        };
+    }
+    true
+}
+
 #[derive(Debug, PartialEq)]
 enum Mouse {
     Click { x: u16, y: u16 },
@@ -115,11 +133,18 @@ impl Preview {
             };
             if !input.is_empty() {
                 n[5] = n[5].saturating_add(1);
+                if !keeps_history(&input) {
+                    self.drop_history(super::CacheLoss::Reset);
+                }
                 return self.block();
             }
             return Vec::new();
         }
         if self.pending.submitting || data.is_empty() {
+            // Keep the Enter hint and its restore bytes. Only the cached rows are stale.
+            if !keeps_history(&REPORT.replace_all(data, &b""[..])) {
+                self.clear_caches(super::CacheLoss::Reset);
+            }
             return Vec::new();
         }
         // Only the preview joins split reports. SSH already received the original bytes.
@@ -196,7 +221,10 @@ impl Preview {
                     .extend_from_slice(&bytes[e.valid_up_to()..]);
                 std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap()
             }
-            Err(_) => return self.clear(),
+            Err(_) => {
+                self.drop_history(super::CacheLoss::Reset);
+                return self.clear();
+            }
         };
         if text.is_empty() {
             return if mouse {
@@ -212,6 +240,9 @@ impl Preview {
             text
         };
         if !text.chars().all(|c| c == '\x7f' || self.supported(c)) {
+            if !keeps_history(text.as_bytes()) {
+                self.drop_history(super::CacheLoss::Reset);
+            }
             return self.clear();
         }
         if self.pending.keys.chars().count() + text.chars().count() > 256 {

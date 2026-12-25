@@ -245,6 +245,18 @@ enum NudgeReason {
     Cache,
 }
 
+/// Why cached scroll rows were lost. The order matches the speed log fields.
+#[derive(Clone, Copy)]
+enum CacheLoss {
+    Layout,
+    Mismatch,
+    Sensitive,
+    Reset,
+    Full,
+}
+
+pub(crate) const CACHE_LOSSES: usize = CacheLoss::Full as usize + 1;
+
 pub(crate) struct Preview {
     parser: Parser,
     agent: Agent,
@@ -266,6 +278,8 @@ pub(crate) struct Preview {
     lines: Vec<String>,
     region: Option<(u16, u16, u16)>,
     band: Option<(u16, u16)>,
+    // Frames went unrecorded, so the next recorded one may be far from the cached rows.
+    gap: bool,
     scroll: i32,
     outstanding: i32,
     click: Option<(u16, u16)>,
@@ -276,6 +290,7 @@ pub(crate) struct Preview {
     gesture_until: Option<Instant>,
     wheel_preview: WheelPreview,
     local_preview: LocalPreview,
+    losses: [u64; CACHE_LOSSES],
 }
 
 impl Preview {
@@ -301,6 +316,7 @@ impl Preview {
             lines: Vec::new(),
             region: None,
             band: None,
+            gap: false,
             scroll: 0,
             outstanding: 0,
             click: None,
@@ -311,7 +327,12 @@ impl Preview {
             gesture_until: None,
             wheel_preview: WheelPreview::default(),
             local_preview: LocalPreview::default(),
+            losses: [0; CACHE_LOSSES],
         }
+    }
+
+    pub fn take_losses(&mut self) -> [u64; CACHE_LOSSES] {
+        std::mem::take(&mut self.losses)
     }
 
     pub fn recognized(&self) -> bool {
@@ -362,8 +383,8 @@ impl Preview {
         self.outstanding -= take * self.outstanding.signum();
     }
 
-    fn drop_history(&mut self) {
-        self.clear_caches();
+    fn drop_history(&mut self, loss: CacheLoss) {
+        self.clear_caches(loss);
         self.transcript.clear();
         self.lines.clear();
         self.region = None;
@@ -394,10 +415,9 @@ impl Preview {
                 self.prompt = Prompt::Unknown;
             }
             self.draft = None;
-            self.drop_history();
-        } else {
-            self.drop_gesture();
+            self.pause_history();
         }
+        self.drop_gesture();
         self.drop_wheel_preview();
         self.drop_local_preview();
         std::mem::take(&mut self.restore)
@@ -491,17 +511,35 @@ impl Preview {
             && self.gesture_until.is_some_and(|t| t > Instant::now())
     }
 
+    fn screen_sensitive(&self) -> bool {
+        let s = self.parser.screen();
+        let (rows, cols) = s.size();
+        (0..rows).any(|i| sensitive(&cells(s, i, 0, cols)))
+    }
+
+    fn pause_history(&mut self) {
+        if !self.gap && self.region.is_some() && self.screen_sensitive() {
+            self.drop_history(CacheLoss::Sensitive);
+        }
+        self.gap = true;
+    }
+
+    // Cached rows survive. record() checks them against the next recognized screen.
     fn block(&mut self) -> Vec<u8> {
         self.prompt = Prompt::Blocked;
         self.pending = Pending::default();
         self.hint.clear();
         self.frame.marker = None;
-        self.drop_history();
         self.clear()
     }
 
+    fn block_and_forget(&mut self, loss: CacheLoss) -> Vec<u8> {
+        self.drop_history(loss);
+        self.block()
+    }
+
     pub fn reset_input(&mut self) {
-        self.block();
+        self.block_and_forget(CacheLoss::Reset);
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -542,9 +580,13 @@ impl Preview {
         if (y.saturating_sub(3)..rows.min(y.saturating_add(4)))
             .any(|i| sensitive(&cells(s, i, 0, cols)))
         {
-            self.block();
+            self.block_and_forget(CacheLoss::Sensitive);
             return out;
         }
+        if self.gap && self.region.is_some() && self.screen_sensitive() {
+            self.drop_history(CacheLoss::Sensitive);
+        }
+        let s = self.parser.screen();
         if !matches!(self.frame.control, Control::Text) || self.frame.sync || s.hide_cursor() {
             return out;
         }
@@ -616,6 +658,7 @@ impl Preview {
                 break;
             };
             self.history_bytes -= row.len();
+            self.count_loss(CacheLoss::Full);
         }
     }
 
@@ -631,6 +674,7 @@ impl Preview {
                 break;
             };
             self.future_bytes -= row.len();
+            self.count_loss(CacheLoss::Full);
         }
     }
 
@@ -648,7 +692,23 @@ impl Preview {
         self.local_preview = LocalPreview::default();
     }
 
-    fn clear_caches(&mut self) {
+    fn count_loss(&mut self, loss: CacheLoss) {
+        let n = &mut self.losses[loss as usize];
+        *n = n.saturating_add(1);
+    }
+
+    fn forget_future(&mut self) {
+        if !self.future.is_empty() {
+            self.count_loss(CacheLoss::Mismatch);
+        }
+        self.future.clear();
+        self.future_bytes = 0;
+    }
+
+    fn clear_caches(&mut self, loss: CacheLoss) {
+        if !self.history.is_empty() || !self.future.is_empty() {
+            self.count_loss(loss);
+        }
         self.history.clear();
         self.history_bytes = 0;
         self.future.clear();
@@ -678,7 +738,7 @@ impl Preview {
     fn apply_band(&mut self, band: (usize, usize)) {
         let band = (band.0 as u16, band.1 as u16);
         if self.band.is_some_and(|prev| prev != band) {
-            self.clear_caches();
+            self.clear_caches(CacheLoss::Layout);
         }
         self.band = Some(band);
     }
@@ -727,21 +787,43 @@ impl Preview {
         (from <= to && distinct_nonblank(&old[from..to]) >= MIN_STABLE_BODY).then_some(drop_future)
     }
 
+    // Chance matches at the edges are common after a gap. Require most of the
+    // moving rows, including their styles, to line up.
+    fn adjoins(&self, lines: &[String], current: &[Vec<u8>]) -> bool {
+        let old = &self.lines;
+        let same = old.iter().zip(lines).take_while(|(a, b)| a == b).count();
+        let (from, to, overlap, span) = if same == lines.len() || self.inplace_keep(lines).is_some()
+        {
+            (0, 0, same, lines.len())
+        } else if let Some((n, start, end)) = scroll_band(old, lines) {
+            (start + n, start, end - start - n, end - start)
+        } else if let Some((n, start, end)) = scroll_band(lines, old) {
+            (start, start + n, end - start - n, end - start)
+        } else {
+            return false;
+        };
+        overlap * 2 >= span
+            && distinct_nonblank(&old[from..from + overlap]) >= MIN_STABLE_BODY
+            && self.transcript[from..from + overlap] == current[to..to + overlap]
+    }
+
     fn record(&mut self, first: u16) -> Option<i32> {
+        let gap = std::mem::take(&mut self.gap);
         let s = self.parser.screen();
         let (rows, cols) = s.size();
         let end = first.saturating_sub(1);
         if end < 2 {
-            self.drop_history();
+            self.drop_history(CacheLoss::Layout);
             return None;
         }
         let lines: Vec<String> = (0..end).map(|i| cells(s, i, 0, cols)).collect();
         if lines.iter().any(|line| sensitive(line)) {
-            self.drop_history();
+            self.drop_history(CacheLoss::Sensitive);
             return None;
         }
         let ident = (rows, cols, first);
-        if self.region == Some(ident) && self.lines == lines {
+        let unchanged = self.region == Some(ident) && self.lines == lines;
+        if unchanged && !gap {
             self.transcript_fresh = false;
             return Some(0);
         }
@@ -759,15 +841,23 @@ impl Preview {
             (current, separator)
         };
         if self.region != Some(ident) {
-            self.clear_caches();
+            self.clear_caches(CacheLoss::Layout);
             self.region = Some(ident);
             self.set_transcript(current, lines, separator);
             return None;
         }
+        if gap && !self.adjoins(&lines, &current) {
+            self.clear_caches(CacheLoss::Mismatch);
+            self.set_transcript(current, lines, separator);
+            return None;
+        }
+        if unchanged {
+            self.set_transcript(current, lines, separator);
+            return Some(0);
+        }
         if let Some(drop_future) = self.inplace_keep(&lines) {
             if drop_future {
-                self.future.clear();
-                self.future_bytes = 0;
+                self.forget_future();
             }
             self.set_transcript(current, lines, separator);
             return Some(0);
@@ -775,7 +865,7 @@ impl Preview {
         let forward = scroll_band(&self.lines, &lines);
         let reverse = scroll_band(&lines, &self.lines);
         if forward.is_some() && reverse.is_some() {
-            self.clear_caches();
+            self.clear_caches(CacheLoss::Mismatch);
             self.set_transcript(current, lines, separator);
             return None;
         }
@@ -790,8 +880,7 @@ impl Preview {
                     }
                 }
             } else {
-                self.future.clear();
-                self.future_bytes = 0;
+                self.forget_future();
             }
             for row in std::mem::take(&mut self.transcript)
                 .into_iter()
@@ -815,6 +904,7 @@ impl Preview {
                     }
                 }
             } else {
+                self.count_loss(CacheLoss::Mismatch);
                 self.history.clear();
                 self.history_bytes = 0;
             }
@@ -830,7 +920,7 @@ impl Preview {
             self.set_transcript(current, lines, separator);
             return Some(-(n as i32));
         }
-        self.clear_caches();
+        self.clear_caches(CacheLoss::Mismatch);
         self.set_transcript(current, lines, separator);
         None
     }

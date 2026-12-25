@@ -1502,3 +1502,190 @@ fn local_preview_invalidates_on_screen_and_still_matches() {
     assert_eq!(cached.key(b"z"), uncached.key(b"z"));
     assert_eq!(cached.key(b"\r"), uncached.key(b"\r"));
 }
+
+fn prime_rows() -> (Preview, Parser) {
+    let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    for i in 0..=5 {
+        display.process(&p.screen(&test_cached_rows_frame(i)));
+    }
+    (p, display)
+}
+
+fn away() -> &'static [u8] {
+    b"\x1b[32;1Hdialog"
+}
+
+fn tall_display(lines: &[String]) -> Parser {
+    let mut display = Parser::new(TALL_ROWS, TALL_COLS, 0);
+    display.process(&tall_frame_from(lines));
+    display
+}
+
+#[test]
+fn navigation_keys_keep_scroll_cache() {
+    for key in ["\x1b[A", "\x1bOB", "\t", "\x1b[Z", "\x1b"] {
+        let case = EdgeCase::Header;
+        let mut p = prime_tall(case);
+        // The second key arrives before the remote repaints the prompt.
+        p.key(key.as_bytes());
+        p.key(key.as_bytes());
+        assert!(p.key(WHEEL_UP).is_empty(), "{key:?}");
+        p.screen(&tall_frame(10, 10, case));
+        let mut display = tall_display(&tall_lines(10, 10, case));
+        display.process(&p.key(WHEEL_UP));
+        assert_tall_rows(display.screen(), 9, 10, case);
+    }
+}
+
+#[test]
+fn redrawing_keys_drop_scroll_cache() {
+    for key in ["\x0f", "\x0c", "\x1b[6~", "\x1b\x0f", "\x1b[A\x0f"] {
+        let mut p = prime_tall(EdgeCase::Header);
+        p.key(key.as_bytes());
+        assert!(p.history.is_empty(), "{key:?}");
+        // The prompt is unrecognized until the next frame.
+        let mut p = prime_tall(EdgeCase::Header);
+        p.key(b"\t");
+        p.key(key.as_bytes());
+        assert!(p.history.is_empty(), "{key:?} after tab");
+        for typed in ["x", "x\r"] {
+            let mut p = prime_tall(EdgeCase::Header);
+            p.key(typed.as_bytes());
+            assert!(!p.history.is_empty(), "{typed:?}");
+            p.key(key.as_bytes());
+            assert!(p.history.is_empty(), "{key:?} after {typed:?}");
+        }
+    }
+}
+
+#[test]
+fn scroll_cache_survives_a_dialog_when_most_rows_line_up() {
+    let case = EdgeCase::Both;
+    for (origin, frame) in [(10, 10), (10, 11), (13, 13), (8, 12)] {
+        let mut p = prime_tall(case);
+        p.screen(away());
+        assert!(p.key(WHEEL_UP).is_empty());
+        p.screen(&tall_frame(origin, frame, case));
+        let mut display = tall_display(&tall_lines(origin, frame, case));
+        display.process(&p.key(WHEEL_UP));
+        assert_tall_rows(display.screen(), origin - 1, frame, case);
+    }
+}
+
+#[test]
+fn chance_edge_matches_after_a_dialog_never_paint_old_rows() {
+    let edge = ["    }", "", "• Ran cargo test"].map(String::from);
+    let rows = |from: usize, n: usize| (from..from + n).map(|i| format!("line {i}"));
+    for shared in 1..=3 {
+        let tail = &edge[..shared];
+        for hidden in [away(), b"\x1b[6~".as_slice()] {
+            let mut p = Preview::new(Agent::named("codex").unwrap(), "auto", TALL_ROWS, TALL_COLS);
+            for from in 0..=10 {
+                let mut lines: Vec<String> = rows(from, 26).collect();
+                if from == 10 {
+                    lines.truncate(26 - shared);
+                    lines.extend_from_slice(tail);
+                }
+                p.screen(&tall_frame_from(&lines));
+            }
+            if hidden == away() {
+                p.screen(hidden);
+            } else {
+                p.key(hidden);
+            }
+            let mut after = tail.to_vec();
+            after.extend(rows(90, 26 - shared));
+            p.screen(&tall_frame_from(&after));
+            let mut display = tall_display(&after);
+            display.process(&p.key(WHEEL_UP));
+            assert_tall(display.screen(), &after);
+        }
+    }
+}
+
+#[test]
+fn restyled_rows_after_a_dialog_drop_scroll_cache() {
+    let lines = tall_lines(10, 10, EdgeCase::Header);
+    let mut p = prime_tall(EdgeCase::Header);
+    p.screen(away());
+    let green: Vec<String> = lines.iter().map(|l| format!("\x1b[32m{l}\x1b[m")).collect();
+    p.screen(&tall_frame_from(&green));
+    assert!(p.history.is_empty());
+}
+
+#[test]
+fn sensitive_text_during_a_gap_drops_scroll_cache() {
+    let far = "\x1b[32;1HPIN:\x1b[2;1H";
+    let hidden = format!("\x1b[?25l{far}");
+    let steps: [&[&[u8]]; 3] = [
+        &[b"s", hidden.as_bytes(), b"k", b"\t"],
+        &[b"k", b"\t", b"s", hidden.as_bytes()],
+        &[
+            b"k",
+            b"\x1b[A",
+            b"k",
+            b"\x1b[A",
+            b"s",
+            b"\x1b[2;1H\x1b[2KPIN:\x1b[28;3H",
+        ],
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        let mut p = prime_tall(EdgeCase::Header);
+        for pair in step.chunks(2) {
+            if pair[0] == b"k" {
+                p.key(pair[1]);
+            } else {
+                p.screen(pair[1]);
+            }
+        }
+        assert!(p.history.is_empty(), "case {i}");
+    }
+    let mut p = prime_tall(EdgeCase::Header);
+    p.key(b"password:");
+    assert!(p.history.is_empty(), "typed label");
+}
+
+#[test]
+fn sensitive_text_anywhere_in_an_unrecognized_screen_drops_scroll_cache() {
+    // The first case hides the label far from a cursor that left the prompt.
+    for change in ["\x1b[9;1HPIN:\x1b[2;1H", "\x1b[2;1HPIN:\x1b[4;3H"] {
+        let (mut p, _) = prime_rows();
+        p.screen(change.as_bytes());
+        assert!(p.history.is_empty(), "{change:?}");
+        assert!(p.lines.is_empty(), "{change:?}");
+    }
+}
+
+#[test]
+fn cache_losses_are_counted_by_reason_only_when_rows_were_cached() {
+    let losses = |change: &dyn Fn(&mut Preview)| {
+        let (mut p, _) = prime_rows();
+        assert_eq!(p.take_losses(), [0; CACHE_LOSSES]);
+        change(&mut p);
+        change(&mut p);
+        p.take_losses()
+    };
+    let taller = "\x1b[?2026h\x1b[2J\x1b[1;1HA\x1b[2;1HB\x1b[3;1HC\x1b[4;1H────────\x1b[6;1H────────\x1b[7;1H? for shortcuts\x1b[5;1H› \x1b[5;3H\x1b[?2026l";
+    assert_eq!(
+        losses(&|p| drop(p.screen(taller.as_bytes()))),
+        [1, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        losses(&|p| drop(p.screen(&transcript_frame("FRESH-TOP", "FRESH-BOT")))),
+        [0, 1, 0, 0, 0]
+    );
+    assert_eq!(
+        losses(&|p| drop(p.screen(b"\x1b[9;1HPIN:\x1b[2;1H"))),
+        [0, 0, 1, 0, 0]
+    );
+    assert_eq!(losses(&|p| p.reset_input()), [0, 0, 0, 1, 0]);
+    assert_eq!(losses(&|p| drop(p.key(b"\x1b[A"))), [0; CACHE_LOSSES]);
+
+    let (mut p, _) = prime_rows();
+    let cached = p.history.len();
+    for _ in 0..CACHE_ROWS + 2 - cached {
+        p.push_history(b"x".to_vec());
+    }
+    assert_eq!(p.take_losses(), [0, 0, 0, 0, 2]);
+}

@@ -599,7 +599,7 @@ impl Preview {
             return self.clear();
         }
         if sensitive(&format!("› {line}")) {
-            return self.block();
+            return self.block_and_forget(super::CacheLoss::Sensitive);
         }
         let s = self.parser.screen();
         let (rows, cols) = s.size();

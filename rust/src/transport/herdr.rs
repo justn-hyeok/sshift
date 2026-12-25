@@ -291,6 +291,7 @@ fn relay(
             let parse_end = Instant::now();
             speed.parse(parse_end, parse_end.saturating_duration_since(parse_start));
             speed.frames(parse_end, link.take_frames(), link.take_passed());
+            speed.losses(parse_end, link.take_losses());
             speed.queues(parse_end, link.local.len(), link.remote.len());
             if !link.local.is_empty() {
                 flush(local_out, &mut link.local)?;
