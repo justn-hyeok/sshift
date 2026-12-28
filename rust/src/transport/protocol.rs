@@ -130,6 +130,8 @@ pub(super) struct Link {
     pending: bool,
     frames: [u64; 9],
     passed: u64,
+    local_input: u64,
+    local_control: u64,
 }
 
 impl Link {
@@ -222,6 +224,13 @@ impl Link {
         Some(())
     }
 
+    pub(super) fn take_local_counts(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(&mut self.local_input),
+            std::mem::take(&mut self.local_control),
+        )
+    }
+
     pub(super) fn take_passed(&mut self) -> u64 {
         std::mem::take(&mut self.passed)
     }
@@ -245,6 +254,13 @@ impl Link {
     }
 
     fn frame_defer(&mut self, incoming: bool, ch: u32, kind: u8, data: &[u8], next: &[u8]) {
+        // Count complete local frames before any credit adjustment or preview decision.
+        let input = !incoming && ch != 0 && kind == DATA && !data.is_empty();
+        if input {
+            self.local_input = self.local_input.saturating_add(1);
+        } else if !incoming && (ch == 0 || kind != DATA) {
+            self.local_control = self.local_control.saturating_add(1);
+        }
         {
             let out = local_writes(&mut self.raw, &mut self.local);
             if incoming && kind != DATA && kind != CREDIT {
@@ -274,7 +290,7 @@ impl Link {
             return;
         }
         let Some(view) = self.views.get_mut(&ch) else {
-            if !incoming && kind == DATA {
+            if input {
                 self.passed = self.passed.saturating_add(1);
             }
             return send(dest, ch, kind, data);

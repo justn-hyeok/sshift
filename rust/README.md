@@ -99,7 +99,7 @@ to read them in ms.
 7. Longest time the local output queue stayed nonempty in ns
 8. Reads paused for queue capacity at least once (1 or 0)
 9. Longest relay iteration in ns, excluding the wait for I/O
-10. Longest time in ns from local input readiness to an SSH write attempt
+10. Longest time in ns from local read readiness to an SSH write attempt in a relay iteration that completed input DATA
 11. Longest time the queue toward SSH stayed nonempty in ns
 12. Stall indicator (1 or 0)
 13. Input frames sent to a recognized agent with previews off
@@ -117,15 +117,24 @@ to read them in ms.
 25. Times cached rows were dropped because sensitive text was detected
 26. Times cached rows were dropped by a resize, a permission change, a full queue or a control key such as Ctrl+O
 27. Cached rows removed at the size limit
+28. Complete nonempty local DATA frames on nonzero channels, including pass-through input
+29. Complete local control frames (channel zero or any non-DATA type), including locally consumed credit
 
-Frame counts cover typing, pastes and mouse events. They never include content.
+Fields 28–29 count frames before preview or credit handling. Empty DATA on a
+nonzero channel, unframed handshakes and remote traffic contribute to neither.
+Input covers typing, pastes and mouse events. The log stores only numeric
+aggregates and timestamps. It omits payloads, keys, paths and channel IDs.
 
 To investigate a stall, start with the rows from 30 seconds before it through
 10 seconds after it. Look for a 1 in field 12. The relay flags a processing
 or dispatch time above 16ms, a queue held for more than 50ms in either
 direction, or reads paused for queue space. These thresholds are diagnostic.
-Field 10 starts when the relay notices input and ends at a write attempt.
-It excludes time waiting to be noticed and does not confirm delivery.
+In rows with 28–29, control traffic alone cannot raise field 10. Older rows
+can include control-only writes. A mixed batch contributes one timing sample
+starting at the poll that reported the final input fragment. The write attempt
+may still be serving earlier queued bytes. A zero can mean no qualifying sample.
+This interval excludes earlier waits and cannot establish delivery or real
+typing latency.
 
 Share only those rows and the local time with time zone.
 Samples reveal activity timing and volume but contain no typed text, terminal

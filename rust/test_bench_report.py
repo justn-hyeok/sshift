@@ -75,6 +75,44 @@ def run_report(args, env=None):
 
 
 class BenchReport(unittest.TestCase):
+    def test_synthetic_preview_comparisons(self):
+        cases = [
+            # metric, baseline, current, mode, exit code, report text
+            ("scroll", metric(), metric(previews=0), "full", 1, "functional loss: scroll previews 0"),
+            ("scroll/400", metric(), metric(previews=0), "full", 1, "functional loss: scroll/400"),
+            ("typing/ko", metric(), metric(previews=10), "full", 0, "-50.0%"),
+            ("typing/ko", metric(), metric(previews=9), "full", 1, "functional loss: typing/ko"),
+            ("scroll", metric(previews=0), metric(previews=0), "full", 0, "no baseline previews"),
+            ("scroll", metric(), metric(previews=None), "full", 0, "unsupported"),
+            ("scroll", metric(previews=None), metric(previews=0), "full", 0, "baseline unsupported"),
+            ("scroll/400", None, metric(previews=0), "full", 0, "no baseline"),
+            ("scroll", metric(n=0, previews=0), metric(previews=0), "full", 0, "no baseline samples"),
+            ("scroll", metric(), metric(n=0, previews=0), "full", 0, "no samples"),
+            ("scroll", metric(), metric(n=3, previews=0), "full", 0, "different sample counts"),
+            ("scroll", metric(), metric(previews=0), "quick", 0, "different modes"),
+        ]
+        for name, before, after, mode, code, expected in cases:
+            with self.subTest(name=name, expected=expected), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                baseline, current = report(), report(mode=mode)
+                if before is not None:
+                    baseline["metrics"][name] = before
+                current["metrics"][name] = after
+                write_json(root / "base.json", baseline)
+                write_json(root / "current.json", current)
+                proc = run_report([
+                    "--current", str(root / "current.json"), "--label", "synthetic",
+                    "--baseline", str(root / "base.json"), "--out", str(root),
+                ])
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                for filename in ("summary.md", "index.html"):
+                    self.assertIn(expected, (root / filename).read_text(encoding="utf-8"))
+                shown = after.get("previews", "n/a") if after["n"] else "n/a"
+                prefix = "| %s | %d | %s |" % (name, after["n"], shown)
+                row = next(line for line in proc.stdout.splitlines() if line.startswith(prefix))
+                if not code:
+                    self.assertIn(expected, row)
+
     def test_writes_dashboard_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

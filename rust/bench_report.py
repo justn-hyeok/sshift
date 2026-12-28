@@ -17,7 +17,8 @@ REQUIRED_METRICS = (
     "backspace",
 )
 COMPARE_TRANSPORTS = ("local", "ssh", "mosh", "sshift")
-PREVIEW_METRICS = ("typing/en", "typing/ko")
+REQUIRED_PREVIEWS = ("typing/en", "typing/ko")
+PREVIEW_METRICS = REQUIRED_PREVIEWS + ("scroll", "scroll/400")
 HISTORY_MAX = 50
 MAX_JSON_BYTES = 1 << 20
 MAX_LABEL = 80
@@ -189,7 +190,7 @@ def fmt_ms(value):
 
 
 def fmt_previews(metric):
-    if "previews" not in metric:
+    if "previews" not in metric or not metric["n"]:
         return "n/a"
     return "%d" % metric["previews"]
 
@@ -238,36 +239,47 @@ def merge_history(entries, current):
     return merged[-HISTORY_MAX:]
 
 
+def preview_comparison(current, baseline, name):
+    metric = current["metrics"][name]
+    if "previews" not in metric:
+        return None, "unsupported"
+    if not metric["n"]:
+        return None, "no samples"
+    if baseline is None or name not in baseline["metrics"]:
+        return None, "no baseline"
+    base = baseline["metrics"][name]
+    if "previews" not in base:
+        return None, "baseline unsupported"
+    if current["mode"] != baseline["mode"]:
+        return None, "different modes"
+    if not base["n"]:
+        return None, "no baseline samples"
+    if metric["n"] != base["n"]:
+        return None, "different sample counts"
+    if not base["previews"]:
+        return None, "no baseline previews"
+    return base["previews"], fmt_pct(pct_delta(metric["previews"], base["previews"]))
+
+
 def preview_failures(current, baseline):
     failures = []
     for name in PREVIEW_METRICS:
-        metric = current["metrics"][name]
-        if metric["n"] == 0:
+        metric = current["metrics"].get(name)
+        if metric is None:
+            continue
+        if name in REQUIRED_PREVIEWS and metric["n"] == 0:
             failures.append("functional loss: %s count is 0" % name)
             continue
-        if "previews" in metric and metric["previews"] == 0:
+        if name in REQUIRED_PREVIEWS and metric.get("previews") == 0:
             failures.append(
                 "functional loss: %s previews 0/%d" % (name, metric["n"])
             )
             continue
-        if baseline is None:
-            continue
-        base = baseline["metrics"].get(name)
-        if not base or "previews" not in metric or "previews" not in base:
-            continue
-        if base["previews"] <= 0:
-            continue
-        if metric["previews"] < PREVIEW_LOSS_RATIO * base["previews"]:
+        before, delta = preview_comparison(current, baseline, name)
+        if before is not None and metric["previews"] < PREVIEW_LOSS_RATIO * before:
             failures.append(
                 "functional loss: %s previews %d vs baseline %d (%s)"
-                % (
-                    name,
-                    metric["previews"],
-                    base["previews"],
-                    fmt_pct(
-                        pct_delta(metric["previews"], base["previews"])
-                    ),
-                )
+                % (name, metric["previews"], before, delta)
             )
     return failures
 
@@ -324,8 +336,10 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
         [
             "## Metrics",
             "",
-            "| metric | n | previews | p50 | p95 | p99 | p50 vs base | p95 vs base | p99 vs base |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "Synthetic PTY input times end at the first preview or peer acknowledgement.",
+            "",
+            "| metric | n | previews | p50 | p95 | p99 | p50 vs base | p95 vs base | p99 vs base | previews vs base |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     base_metrics = None if baseline is None else baseline["metrics"]
@@ -333,7 +347,7 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
         metric = current["metrics"][name]
         base = None if base_metrics is None else base_metrics.get(name)
         lines.append(
-            "| %s | %d | %s | %s | %s | %s | %s |"
+            "| %s | %d | %s | %s | %s | %s | %s | %s |"
             % (
                 name,
                 metric["n"],
@@ -342,6 +356,7 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
                 fmt_ms(metric["p95"]),
                 fmt_ms(metric["p99"]),
                 metric_delta_cells(metric, base),
+                preview_comparison(current, baseline, name)[1],
             )
         )
     lines.extend(
@@ -423,6 +438,7 @@ def html_metric_rows(current, baseline):
             cells.append(
                 '<span class="d%s">%s</span>' % (delta_class(delta), esc(fmt_pct(delta)))
             )
+        cells.append(esc(preview_comparison(current, baseline, name)[1]))
         rows.append("<tr><td>" + "</td><td>".join(cells) + "</td></tr>")
     return "\n".join(rows)
 
@@ -654,7 +670,7 @@ img.badge { height: 20px; vertical-align: middle; }
 <section class="card">
 <h2>Metrics</h2><p>Synthetic PTY. First preview or peer acknowledgement, whichever arrives first. Small samples make tail percentiles noisy. <a href="https://github.com/justn-hyeok/sshift/blob/main/BENCHMARKS.md">Method</a></p>
 <div class="tbl"><table>
-<thead><tr><th>metric</th><th>n</th><th>previews</th><th>p50</th><th>p50 Δ</th><th>p95</th><th>p95 Δ</th><th>p99</th><th>p99 Δ</th></tr></thead>
+<thead><tr><th>metric</th><th>n</th><th>previews</th><th>p50</th><th>p50 Δ</th><th>p95</th><th>p95 Δ</th><th>p99</th><th>p99 Δ</th><th>previews vs base</th></tr></thead>
 <tbody>
 %s
 </tbody></table></div>
