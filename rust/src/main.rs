@@ -1,5 +1,6 @@
 mod agents;
 mod cli;
+mod doctor;
 mod prediction;
 mod security;
 mod transport;

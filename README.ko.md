@@ -94,6 +94,26 @@ sshift --no-predict devbox -- agy
 
 매번 새 CLI 프로세스를 시작하며 연결이 끊기면 자동으로 재접속하지 않는다.
 
+## 오프라인 진단과 세션 통계 (Rust main 브랜치)
+
+v0.2.6에는 없는 기능이다. 저장소 루트에서 빌드한 뒤 실행한다.
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml
+rust/target/release/sshift --doctor
+rust/target/release/sshift --predict --stats devbox -- codex
+```
+
+`--doctor`는 네트워크 연결 없이 터미널 상태를 표시하고 Codex, Claude Code, agy의 모의 입력창에서 한글 표시와 암호 입력 차단을 검사한다. 모의 검사 실패 시 종료 코드는 1이다. 터미널 연결 여부는 참고용이다. `sshift doctor`는 기존대로 doctor라는 SSH 호스트에 접속한다.
+
+민감한 정보가 없는 세션에서만 `--stats`를 사용한다. 독립 실행 세션이 끝나면 입력 원문이나 화면 내용 없이 표준 오류에 한 줄로 출력한다.
+
+- `confirmed_edits`는 원격 화면과 일치한 편집 수다.
+- `unmatched_edits`는 원격 화면과 대조하지 못해 버린 편집 수다.
+- `expired_overlays`는 미리보기가 시간 초과로 사라진 횟수다. 이후 원격 화면과 일치할 수 있다.
+
+편집은 백스페이스를 포함해 유니코드 스칼라 단위로 센다. 제출·취소·민감 입력 전환 등으로 집계에서 빠진 편집이 있을 수 있다. 이 값만으로 화면 예측 정확도나 네트워크 왕복 시간을 계산할 수 없다.
+
 ## 업데이트와 삭제
 
 - ZIP으로 설치했다면 사용 중인 연결을 종료한 뒤 새 ZIP의 `sshift` 폴더에서 `./Install.command --upgrade`를 실행한다. 이전 설치는 Herdr 설정 폴더의 `sshift.bak`에 보관한다. 기존 백업이 있으면 중단한다.

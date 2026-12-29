@@ -271,7 +271,10 @@ def run_flood(binary):
         d = Path(tmp.name)
         exe = d / "sshift"
         shutil.copy(binary, exe)
-        (d / f".config/sshift/{HOST}.tabs" / "transport").write_text("ssh")
+        # The relay rejects group-writable configuration even in a private test home.
+        transport = d / f".config/sshift/{HOST}.tabs" / "transport"
+        transport.write_text("ssh")
+        transport.chmod(0o600)
         stub = d / "sshift-roam"
         stub.write_text("#!" + sys.executable + "\n" + HELPER)
         stub.chmod(0o700)

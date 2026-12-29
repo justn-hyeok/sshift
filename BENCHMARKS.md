@@ -161,7 +161,11 @@ Linux에서는 사용 가능한 CPU 하나에 벤치와 릴레이를 함께 배�
 python3 rust/bench_flood.py rust/target/release/sshift --output flood.json
 ```
 
-실행 요약에서 p50·p95·p99·최댓값을 ms로 볼 수 있다.
+전체 실행 후 [공개 대시보드](https://justn-hyeok.github.io/sshift/)와
+[요약](https://justn-hyeok.github.io/sshift/summary.md)의 **Herdr flood** 표에서
+현재 빌드와 기준 빌드의 표본 수, p50·p95·p99·최댓값(ms)을 비교할 수 있다.
+특히 표본 5개의 p99는 한 번의 지연에도 크게 흔들린다. 여러 번 실행해
+같은 경향이 반복되는지 확인한다. quick 모드에서는 이 표를 생략한다.
 `benchmark-artifact`에 현재 버전의 `flood.json`과 비교 대상이 있으면
 `flood-baseline.json`도 저장한다.
 

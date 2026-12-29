@@ -139,6 +139,44 @@ def parse_compare(raw):
     return metrics
 
 
+FLOOD_COLUMNS = ("metric", "build", "n", "p50", "p95", "p99", "max")
+FLOOD_NOTE = (
+    "Local Herdr relay under output load. flood/ko and flood/tiny time Korean "
+    "input through peer acknowledgement. On untracked channels, header measures "
+    "header delivery and key_ack measures input after the header arrives. "
+    "These timings exclude network and display latency. Small samples make "
+    "tail percentiles noisy, especially with five observations."
+)
+
+
+def parse_flood(raw):
+    if not isinstance(raw, dict):
+        raise InputError("flood must be an object with metrics")
+    metrics = parse_metrics(raw.get("metrics"), required=False)
+    for name, data in raw["metrics"].items():
+        if name not in metrics:
+            raise InputError("invalid flood metric name")
+        metric = metrics[name]
+        metric["max"] = finite_float(data.get("max"), name + ".max")
+        if not metric["n"] or not (
+            metric["p50"] <= metric["p95"] <= metric["p99"] <= metric["max"]
+        ):
+            raise InputError("invalid flood samples for " + name)
+    return metrics
+
+
+def flood_rows(current, baseline):
+    rows = []
+    for name in sorted(current.keys() | baseline.keys()):
+        for build, metrics in (("current", current), ("baseline", baseline)):
+            if name in metrics:
+                metric = metrics[name]
+                cells = [name, build, str(metric["n"])]
+                cells.extend(fmt_ms(metric[key]) for key in FLOOD_COLUMNS[3:])
+                rows.append(cells)
+    return rows
+
+
 def parse_history_entry(raw):
     if not isinstance(raw, dict):
         raise InputError("history entry must be an object")
@@ -324,7 +362,7 @@ def metric_delta_cells(metric, base):
     )
 
 
-def render_summary(label, current, baseline, base_label, compare, warnings, failures):
+def render_summary(label, current, baseline, base_label, compare, warnings, failures, flood=()):
     lines = ["# sshift bench %s (%s)" % (md_ticks(label), current["mode"]), ""]
     for item in failures:
         lines.append("**fail:** %s" % item)
@@ -336,7 +374,7 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
         [
             "## Metrics",
             "",
-            "Synthetic PTY input times end at the first preview or peer acknowledgement.",
+            "Synthetic PTY input times end at the first preview or peer acknowledgement. Small samples make tail percentiles noisy.",
             "",
             "| metric | n | previews | p50 | p95 | p99 | p50 vs base | p95 vs base | p99 vs base | previews vs base |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -381,6 +419,11 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
                 fmt_pct(pct_delta(current["binary_bytes"], baseline["binary_bytes"])),
             )
         )
+    if flood:
+        lines.extend(["", "## Herdr flood", "", FLOOD_NOTE, ""])
+        lines.append("| " + " | ".join(FLOOD_COLUMNS) + " |")
+        lines.append("|---|---|" + "---:|" * (len(FLOOD_COLUMNS) - 2))
+        lines.extend("| " + " | ".join(row) + " |" for row in flood)
     if compare:
         names = []
         seen = set()
@@ -467,6 +510,21 @@ def html_compare(compare):
         "<section class=\"card\"><h2>Compare p50</h2><p>Local PTY and sshift run locally. SSH and Mosh use loopback. All peers delay their reply by 40ms.</p><div class=\"tbl\"><table>"
         "<thead><tr>%s</tr></thead><tbody>%s</tbody></table></div></section>"
         % (head, "".join(rows))
+    )
+
+
+def html_flood(rows):
+    if not rows:
+        return ""
+    head = "".join("<th>%s</th>" % esc(name) for name in FLOOD_COLUMNS)
+    body = "".join(
+        "<tr>" + "".join("<td>%s</td>" % esc(cell) for cell in row) + "</tr>"
+        for row in rows
+    )
+    return (
+        '<section class="card"><h2>Herdr flood</h2><p>%s</p>'
+        '<div class="tbl"><table><thead><tr>%s</tr></thead>'
+        '<tbody>%s</tbody></table></div></section>' % (esc(FLOOD_NOTE), head, body)
     )
 
 
@@ -597,7 +655,7 @@ def badge_svg(p50):
     )
 
 
-def render_html(label, current, baseline, base_label, compare, history, warnings, failures):
+def render_html(label, current, baseline, base_label, compare, history, warnings, failures, flood=()):
     resources = (
         "<tr><th>cpu</th><td>%s</td><td>%s</td></tr>"
         "<tr><th>rss</th><td>%d KiB</td><td>%s</td></tr>"
@@ -701,7 +759,7 @@ img.badge { height: 20px; vertical-align: middle; }
         html_notes(warnings, "card warn"),
         html_metric_rows(current, baseline),
         resources,
-        html_compare(compare),
+        html_flood(flood) + html_compare(compare),
         trend_svg(history),
     )
 
@@ -729,6 +787,8 @@ def build_parser():
     parser.add_argument("--baseline", help="optional baseline bench_ci JSON")
     parser.add_argument("--base-label", help="baseline label")
     parser.add_argument("--compare", help="optional bench_compare JSON")
+    parser.add_argument("--flood", help="optional bench_flood JSON")
+    parser.add_argument("--flood-baseline", help="optional baseline bench_flood JSON")
     parser.add_argument("--history", help="optional prior history JSON")
     return parser
 
@@ -745,13 +805,19 @@ def main(argv=None):
         baseline = parse_report(load_json(args.baseline), "baseline")
         base_label = clean_text(args.base_label or "baseline", "base-label", MAX_LABEL)
     compare = parse_compare(load_json(args.compare)) if args.compare else None
+    if args.flood_baseline and not (args.flood and args.baseline):
+        raise InputError("--flood-baseline requires --flood and --baseline")
+    flood = flood_rows(
+        parse_flood(load_json(args.flood)) if args.flood else {},
+        parse_flood(load_json(args.flood_baseline)) if args.flood_baseline else {},
+    )
     prior = parse_history(load_json(args.history)) if args.history else []
     failures = preview_failures(current, baseline)
     warnings = noisy_warnings(current, baseline)
     history = merge_history(prior, snapshot(current, label))
     out = Path(args.out)
     summary = render_summary(
-        label, current, baseline, base_label, compare, warnings, failures
+        label, current, baseline, base_label, compare, warnings, failures, flood
     )
     write_text(out / "summary.md", summary if summary.endswith("\n") else summary + "\n")
     write_text(out / "history.json", json.dumps(history, indent=2, sort_keys=True) + "\n")
@@ -759,7 +825,7 @@ def main(argv=None):
     write_text(
         out / "index.html",
         render_html(
-            label, current, baseline, base_label, compare, history, warnings, failures
+            label, current, baseline, base_label, compare, history, warnings, failures, flood
         ),
     )
     write_github_summary(summary)

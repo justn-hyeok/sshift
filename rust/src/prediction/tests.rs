@@ -1689,3 +1689,50 @@ fn cache_losses_are_counted_by_reason_only_when_rows_were_cached() {
     }
     assert_eq!(p.take_losses(), [0, 0, 0, 0, 2]);
 }
+
+#[test]
+fn korean_echo_counts_edits_across_partial_redraw_and_backspace() {
+    let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    for byte in "한글".as_bytes() {
+        display.process(&p.key(&[*byte]));
+    }
+    display.process(&p.screen(&prompt("codex", "한")));
+    assert!(display.screen().contents().contains("한글"));
+    assert_eq!(p.pending.keys, "글");
+    display.process(&p.key(b"\x7f"));
+    display.process(&p.key("국".as_bytes()));
+    display.process(&p.screen(&prompt("codex", "한국")));
+    assert!(display.screen().contents().contains("한국"));
+    assert!(p.pending.keys.is_empty());
+    assert_eq!(
+        session_stats(),
+        "confirmed_edits=4 unmatched_edits=0 expired_overlays=0"
+    );
+}
+
+#[test]
+fn expired_overlay_can_still_match_and_sensitive_repaint_drops_pending() {
+    let mut p = Preview::new(Agent::Codex, "auto", 10, 80);
+    let mut display = Parser::new(10, 80, 0);
+    display.process(&p.screen(&prompt("codex", "")));
+    display.process(&p.key("한".as_bytes()));
+    let deadline = p.deadline().unwrap();
+    display.process(&p.expire(deadline));
+    assert!(p.expire(deadline).is_empty());
+    assert!(!display.screen().contents().contains("한"));
+    display.process(&p.screen(&prompt("codex", "한")));
+    display.process(&p.key(b"x"));
+    display.process(&p.screen(&prompt("codex", "한y")));
+    display.process(&p.key(b"z"));
+    assert_eq!(p.pending.keys, "z");
+    display.process(&p.screen(&prompt("codex", "Password: ")));
+    assert!(p.pending.keys.is_empty());
+    assert!(p.key("글".as_bytes()).is_empty());
+    assert!(!display.screen().contents().contains("한yz"));
+    assert_eq!(
+        session_stats(),
+        "confirmed_edits=1 unmatched_edits=1 expired_overlays=1"
+    );
+}

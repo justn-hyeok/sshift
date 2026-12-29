@@ -3,6 +3,7 @@ mod latency;
 mod reconcile;
 mod render;
 mod state;
+mod stats;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
 };
 use input::Fragments;
 use state::{Pending, Prompt};
+pub(crate) use stats::{enable_stats, session_stats};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use vt100::Parser;
@@ -394,6 +396,7 @@ impl Preview {
     pub fn expire(&mut self, now: Instant) -> Vec<u8> {
         let overlay = self.pending.deadline().is_some_and(|t| t <= now);
         if overlay {
+            stats::expired();
             return self.clear();
         }
         if self.gesture_until.is_some_and(|t| t <= now) {

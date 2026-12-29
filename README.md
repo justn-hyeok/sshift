@@ -107,6 +107,26 @@ sshift --predict --lang en my-host -- agy
 
 To try a locally installed CLI without SSH, run `sshift --predict --local -- codex`.
 
+## Offline checks and session counts (Rust main branch)
+
+Build from source with `cargo build --release --locked --manifest-path rust/Cargo.toml`.
+These flags are not in v0.2.6.
+
+```sh
+rust/target/release/sshift --doctor
+rust/target/release/sshift --predict --stats devbox -- codex
+```
+
+`--doctor` checks terminal availability and runs synthetic Korean input and password suppression checks for Codex, Claude Code and agy. It makes no connection. A failed synthetic check exits with 1. A non-interactive terminal is informational. Bare `sshift doctor` still connects to an SSH host named doctor.
+
+Use `--stats` only with non-sensitive prompts. At session end the standalone relay prints one line to stderr. The counters contain no input text or screen contents.
+
+- `confirmed_edits` counts pending edits consistent with the remote redraw.
+- `unmatched_edits` counts edits discarded when a redraw could not be matched.
+- `expired_overlays` counts timeouts. An expired preview can still match a later echo.
+
+Edits count Unicode scalar values, including Backspace. Submission, cancellation and sensitive prompt transitions can leave edits uncounted. These counters measure echo reconciliation. They cannot establish visual accuracy or network RTT.
+
 ## Input
 
 - `en` predicts printable ASCII.

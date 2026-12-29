@@ -1,4 +1,4 @@
-use super::{latency::Latency, reconcile};
+use super::{latency::Latency, reconcile, stats};
 use crate::agents::Draft;
 use std::time::Instant;
 
@@ -94,11 +94,15 @@ impl Pending {
             match old.and_then(|d| reconcile::acknowledged(d, current, &self.keys)) {
                 Some(n) => {
                     if n > 0 {
+                        stats::confirmed(&self.keys[..n]);
                         self.latency.acknowledge(now);
                     }
                     self.keys.drain(..n);
                 }
-                None => self.keys.clear(),
+                None => {
+                    stats::unmatched(&self.keys);
+                    self.keys.clear();
+                }
             }
         }
         if self.keys.is_empty() {
