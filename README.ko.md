@@ -4,7 +4,7 @@
 
 **로컬 입력 미리보기와 원격 응답의 차이를 체험하세요.** · [인터랙티브 데모](https://justn-hyeok.github.io/sshift/tour/)
 
-[English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.6](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.6)
+[English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.7](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.7)
 
 [![Linux PTY 영문 입력 중앙값](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [벤치마크 실행](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
 
@@ -44,8 +44,8 @@ mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
 
 | 사용 환경 | 다운로드 | 설치 항목 |
 |---|---|---|
-| Apple Silicon Mac에서 Herdr 사용 | [플러그인 ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-herdr-macos-arm64.zip.sha256) | 실행 파일을 포함한 플러그인 |
-| Apple Silicon Mac에서 터미널 사용 | [CLI 압축 파일](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz.sha256) | `sshift` 명령과 이 명령을 사용하는 플러그인 |
+| Apple Silicon Mac에서 Herdr 사용 | [플러그인 ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip.sha256) | 실행 파일을 포함한 플러그인 |
+| Apple Silicon Mac에서 터미널 사용 | [CLI 압축 파일](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz.sha256) | `sshift` 명령과 이 명령을 사용하는 플러그인 |
 | Linux 또는 macOS에서 Python 사용 | [Python 설치 안내](README.md#python-prototype-for-linux) | 독립 실행형 타이핑 미리보기 |
 
 Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Python은 명령 이름이 같다. 한 환경에는 한 가지 방법으로만 설치한다.
@@ -55,7 +55,7 @@ Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Pyt
 로컬 Mac에만 sshift를 설치한다. 원격에는 Herdr Core와 사용할 에이전트가 필요하다. 예시의 `devbox`는 본인의 SSH 별칭으로 바꾼다.
 
 1. `ssh -oBatchMode=yes devbox true`가 암호 입력 없이 성공하는지 확인한다.
-2. ZIP과 체크섬을 같은 폴더에 저장한다. 그 폴더에서 `shasum -a 256 -c sshift-0.2.6-herdr-macos-arm64.zip.sha256`을 실행해 `OK`를 확인한다.
+2. ZIP과 체크섬을 같은 폴더에 저장한다. 그 폴더에서 `shasum -a 256 -c sshift-0.2.7-herdr-macos-arm64.zip.sha256`을 실행해 `OK`를 확인한다.
 3. 압축을 풀고 **sshift/Install.command**를 더블클릭한다. macOS가 공증되지 않은 파일을 차단할 수 있다.
 4. Herdr 명령 팔레트에서 **sshift · 입력 예측 설정**을 연다. `devbox`를 입력하고 **머신 추가**를 누른다.
 5. 새 머신 **sshift-devbox**에서 에이전트를 실행한다. 셸에서 시작했다면 탭을 다시 연결한다. 기존 머신의 탭은 원래 연결을 유지한다.
@@ -70,9 +70,9 @@ Mac 패키지 두 개는 같은 플러그인 폴더를 사용한다. Rust와 Pyt
 수동 설치를 선택했다면 CLI 압축 파일과 체크섬을 받은 폴더에서 실행한다.
 
 ```sh
-shasum -a 256 -c sshift-0.2.6-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.6-macos-arm64.tar.gz &&
-  cd sshift-0.2.6-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.7-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.7-macos-arm64.tar.gz &&
+  cd sshift-0.2.7-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -94,14 +94,13 @@ sshift --no-predict devbox -- agy
 
 매번 새 CLI 프로세스를 시작하며 연결이 끊기면 자동으로 재접속하지 않는다.
 
-## 오프라인 진단과 세션 통계 (Rust main 브랜치)
+## 오프라인 진단과 세션 통계 (Rust v0.2.7)
 
-v0.2.6에는 없는 기능이다. 저장소 루트에서 빌드한 뒤 실행한다.
+위에서 설치한 독립 실행 CLI로 확인한다.
 
 ```sh
-cargo build --release --locked --manifest-path rust/Cargo.toml
-rust/target/release/sshift --doctor
-rust/target/release/sshift --predict --stats devbox -- codex
+sshift --doctor
+sshift --predict --stats devbox -- codex
 ```
 
 `--doctor`는 네트워크 연결 없이 터미널 상태를 표시하고 Codex, Claude Code, agy의 모의 입력창에서 한글 표시와 암호 입력 차단을 검사한다. 모의 검사 실패 시 종료 코드는 1이다. 터미널 연결 여부는 참고용이다. `sshift doctor`는 기존대로 doctor라는 SSH 호스트에 접속한다.

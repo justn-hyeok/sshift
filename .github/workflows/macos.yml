@@ -1,0 +1,100 @@
+name: Apple silicon packages
+on:
+  workflow_dispatch:
+    inputs:
+      verify_tap:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  packages:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      COPYFILE_DISABLE: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check target and read version
+        run: |
+          test "$(uname -m)" = arm64
+          version=$(awk -F'"' '/^version = /{print $2;exit}' rust/Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Check the published Homebrew formula
+        if: inputs.verify_tap
+        run: |
+          brew install justn-hyeok/tap/sshift
+          brew test justn-hyeok/tap/sshift
+          test "$(sshift --version)" = "sshift $VERSION"
+          sshift --doctor
+      - name: Check and build both profiles
+        if: '!inputs.verify_tap'
+        working-directory: rust
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=registry --remap-path-prefix=$PWD=sshift"
+          cargo fmt --check
+          cargo test --locked -- --include-ignored
+          cargo build --release --locked
+          python3 test_pty.py target/release/sshift
+          node test_mod.mjs
+          cargo build --profile plugin --no-default-features --locked
+          cargo test --profile plugin --no-default-features --locked -- --include-ignored
+      - name: Reuse verified notices only for identical locked dependencies
+        if: '!inputs.verify_tap'
+        run: |
+          git show v0.2.6:rust/Cargo.lock | sed "s/^version = \"0\.2\.6\"$/version = \"$VERSION\"/" > "$RUNNER_TEMP/check.lock"
+          cmp "$RUNNER_TEMP/check.lock" rust/Cargo.lock
+          curl -fsSL --retry 3 https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz -o old.tar.gz
+          echo '1fd64043fde27a3c3ae04e465c688816820ed8b836aedcf91b430b6c114d4d06  old.tar.gz' | shasum -a 256 -c -
+          tar -xOf old.tar.gz sshift-0.2.6-macos-arm64/THIRD-PARTY-NOTICES.md > notices.md
+          test -s notices.md
+      - name: Package and test clean installs
+        if: '!inputs.verify_tap'
+        run: |
+          cli="sshift-$VERSION-macos-arm64"
+          plugin="sshift-$VERSION-herdr-macos-arm64.zip"
+          mkdir -p "dist/$cli/herdr/sshift"
+          cp rust/target/release/sshift rust/install.sh rust/README.md LICENSE "dist/$cli/"
+          cp notices.md "dist/$cli/THIRD-PARTY-NOTICES.md"
+          cp rust/herdr/sshift/{main.js,mod.json} "dist/$cli/herdr/sshift/"
+          rust/package-plugin.sh rust/target/plugin/sshift LICENSE notices.md "dist/$plugin"
+          cd dist
+          tar -czf "$cli.tar.gz" "$cli"
+          for file in "$cli.tar.gz" "$plugin"; do
+            shasum -a 256 "$file" > "$file.sha256"
+            shasum -a 256 -c "$file.sha256"
+          done
+          mkdir verify
+          tar -xzf "$cli.tar.gz" -C verify
+          unzip -q "$plugin" -d verify
+          export HOME="$RUNNER_TEMP/cli"
+          mkdir -p "$HOME"
+          "verify/$cli/install.sh"
+          if "verify/$cli/install.sh"; then exit 1; fi
+          test "$("$HOME/.local/bin/sshift" --version)" = "sshift $VERSION"
+          "$HOME/.local/bin/sshift" --doctor
+          export HOME="$RUNNER_TEMP/plugin"
+          mkdir -p "$HOME"
+          verify/sshift/Install.command
+          bin="$HOME/.config/herdr-app/mods/sshift/bin/sshift"
+          test "$("$bin" --version)" = "sshift $VERSION"
+          "$bin" --doctor
+          for binary in "$bin" "verify/$cli/sshift"; do
+            lipo "$binary" -verify_arch arm64
+            codesign --verify "$binary"
+            if grep -aqF "$GITHUB_WORKSPACE" "$binary"; then exit 1; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: '!inputs.verify_tap'
+        with:
+          name: apple-silicon
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
