@@ -1,4 +1,8 @@
+[![sshift — See your input before the round trip.](showcase/banner.svg)](https://justn-hyeok.github.io/sshift/tour/)
+
 # sshift
+
+**Compare local previews with the remote echo.** · [Interactive tour](https://justn-hyeok.github.io/sshift/tour/)
 
 You’ve got to try sshift—it’s addictive as hell.
 

@@ -1,4 +1,8 @@
+[![sshift — See your input before the round trip.](showcase/banner.svg)](https://justn-hyeok.github.io/sshift/tour/)
+
 # sshift
+
+**로컬 입력 미리보기와 원격 응답의 차이를 체험하세요.** · [인터랙티브 데모](https://justn-hyeok.github.io/sshift/tour/)
 
 [English](README.md) · [벤치마크](BENCHMARKS.md) · [설치와 문제 해결](rust/README.md) · [v0.2.6](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.6)
 

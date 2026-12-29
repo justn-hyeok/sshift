@@ -120,6 +120,8 @@ jobs:
           if [[ -f compare.json ]]; then args+=(--compare compare.json); fi
           if [[ -f history.json ]]; then args+=(--history history.json); fi
           python3 rust/bench_report.py "${args[@]}"
+      - name: Include interactive tour
+        run: cp -R showcase site/tour
       - name: Upload benchmark artifact
         if: always()
         uses: actions/upload-artifact@v7
