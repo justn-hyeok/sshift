@@ -1,3 +1,5 @@
+mod completions;
+
 use crate::agents::Agent;
 use crate::transport::{pty, ssh};
 use std::io;
@@ -8,7 +10,26 @@ const USAGE: &str =
               (HOST | --local) -- COMMAND [ARG...]
        sshift HOST
        sshift --doctor
-  --doctor      Check the local terminal and synthetic prompts offline
+       sshift --completions bash|zsh|fish
+
+First session:
+  sshift --doctor                       Check this installation offline
+  sshift devbox -- codex                Start directly, previews off
+  sshift --predict devbox -- codex      Preview non-sensitive input
+  sshift --predict --local -- claude    Try a supported agent locally
+
+Host presets:
+  Define Host devbox in ~/.ssh/config with HostName, User and Port.
+  Use that alias as HOST. Prediction still requires --predict each time.
+  Authenticate first with ssh devbox. Prediction uses SSH batch mode.
+
+Options:
+  --doctor      Check PATH, Herdr version, terminal and synthetic prompts
+  --completions Print completion script to stdout without changing shell files
+  --lang        Preview language: auto (default), en or ko
+  --local       Run COMMAND on this machine without SSH
+  --version, -V Print the CLI version
+  --help, -h    Show this help
   --stats       Print aggregate edit counts to stderr after a --predict session
   --predict     Allow local previews in codex, claude or agy for this invocation.
                 Do not use for secrets. Default: direct execution.
@@ -140,6 +161,13 @@ pub fn run(args: Vec<String>) -> io::Result<i32> {
     if matches!(args.as_slice(), [flag] if flag == "--doctor") {
         return Ok(crate::doctor::run());
     }
+    if args.first().is_some_and(|flag| flag == "--completions") {
+        let [_, shell] = args.as_slice() else {
+            return Err(invalid("usage: sshift --completions bash|zsh|fish"));
+        };
+        print!("{}", completions::script(shell)?);
+        return Ok(0);
+    }
     let Some(mut opts) = parse(args)? else {
         println!("{USAGE}");
         return Ok(0);
@@ -180,6 +208,18 @@ mod tests {
         assert_eq!(direct.command.get_args().count(), 2);
         let opts = options(&["--predict", "--stats", "host", "--", "codex"]).unwrap();
         assert!(opts.stats);
+    }
+
+    #[test]
+    fn completions_are_standalone() {
+        assert!(run(vec!["--completions".into()]).is_err());
+        assert!(run(vec!["--completions".into(), "bash".into(), "extra".into()]).is_err());
+        let opts = options(&["devbox", "--", "codex", "--completions", "bash"]).unwrap();
+        assert!(opts.preview.is_none());
+        assert_eq!(
+            opts.command.get_args().last().unwrap(),
+            "codex --completions bash"
+        );
     }
 
     #[test]

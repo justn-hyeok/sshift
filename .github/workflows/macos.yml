@@ -1,4 +1,4 @@
-name: Apple silicon packages
+name: Native packages
 on:
   workflow_dispatch:
     inputs:
@@ -42,17 +42,12 @@ jobs:
           cargo build --release --locked
           python3 test_pty.py target/release/sshift
           node test_mod.mjs
+          sh test_install.sh target/release/sshift
           cargo build --profile plugin --no-default-features --locked
           cargo test --profile plugin --no-default-features --locked -- --include-ignored
-      - name: Reuse verified notices only for identical locked dependencies
+      - name: Verify dependency notices
         if: '!inputs.verify_tap'
-        run: |
-          git show v0.2.6:rust/Cargo.lock | sed "s/^version = \"0\.2\.6\"$/version = \"$VERSION\"/" > "$RUNNER_TEMP/check.lock"
-          cmp "$RUNNER_TEMP/check.lock" rust/Cargo.lock
-          curl -fsSL --retry 3 https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz -o old.tar.gz
-          echo '1fd64043fde27a3c3ae04e465c688816820ed8b836aedcf91b430b6c114d4d06  old.tar.gz' | shasum -a 256 -c -
-          tar -xOf old.tar.gz sshift-0.2.6-macos-arm64/THIRD-PARTY-NOTICES.md > notices.md
-          test -s notices.md
+        run: sh rust/fetch-notices.sh
       - name: Package and test clean installs
         if: '!inputs.verify_tap'
         run: |
@@ -61,7 +56,7 @@ jobs:
           mkdir -p "dist/$cli/herdr/sshift"
           cp rust/target/release/sshift rust/install.sh rust/README.md LICENSE "dist/$cli/"
           cp notices.md "dist/$cli/THIRD-PARTY-NOTICES.md"
-          cp rust/herdr/sshift/{main.js,mod.json} "dist/$cli/herdr/sshift/"
+          cp rust/herdr/sshift/{main.js,mod.json,VERSION} "dist/$cli/herdr/sshift/"
           rust/package-plugin.sh rust/target/plugin/sshift LICENSE notices.md "dist/$plugin"
           cd dist
           tar -czf "$cli.tar.gz" "$cli"
@@ -84,6 +79,12 @@ jobs:
           bin="$HOME/.config/herdr-app/mods/sshift/bin/sshift"
           test "$("$bin" --version)" = "sshift $VERSION"
           "$bin" --doctor
+          cmp verify/sshift/VERSION "$HOME/.config/herdr-app/mods/sshift/VERSION"
+          verify/sshift/Install.command --upgrade
+          verify/sshift/Install.command --uninstall
+          test ! -e "$bin"
+          test -x "$HOME"/.config/herdr-app/sshift.removed.*/sshift/bin/sshift
+          verify/sshift/Install.command
           for binary in "$bin" "verify/$cli/sshift"; do
             lipo "$binary" -verify_arch arm64
             codesign --verify "$binary"
@@ -98,3 +99,118 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            cpu: x86_64
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            cpu: aarch64
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          test "$(uname -m)" = "$CPU"
+          version=$(cat rust/herdr/sshift/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "version = \"$version\"" pyproject.toml rust/Cargo.toml
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Test published Linux formula
+        if: inputs.verify_tap
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install justn-hyeok/tap/sshift
+          brew test justn-hyeok/tap/sshift
+          test "$(sshift --version)" = "sshift $VERSION"
+          sshift --doctor
+      - name: Native CLI and PTY tests
+        if: '!inputs.verify_tap'
+        working-directory: rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fish zsh
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=registry --remap-path-prefix=$PWD=sshift"
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --include-ignored
+          cargo build --release --locked
+          python3 test_pty.py target/release/sshift
+          sh test_install.sh target/release/sshift
+          for shell in bash zsh fish; do
+            target/release/sshift --completions "$shell" > "$RUNNER_TEMP/script"
+            test -s "$RUNNER_TEMP/script"
+            "$shell" -n "$RUNNER_TEMP/script"
+          done
+      - name: Pack and verify Linux CLI
+        if: '!inputs.verify_tap'
+        run: |
+          sh rust/fetch-notices.sh
+          cli="sshift-$VERSION-linux-$ARCH"
+          mkdir -p "dist/$cli"
+          cp rust/target/release/sshift rust/install.sh rust/README.md LICENSE "dist/$cli/"
+          cp notices.md "dist/$cli/THIRD-PARTY-NOTICES.md"
+          cd dist
+          tar -czf "$cli.tar.gz" "$cli"
+          sha256sum "$cli.tar.gz" > "$cli.tar.gz.sha256"
+          sha256sum -c "$cli.tar.gz.sha256"
+          mkdir verify
+          tar -xzf "$cli.tar.gz" -C verify
+          export HOME="$RUNNER_TEMP/clean"
+          mkdir -p "$HOME"
+          "verify/$cli/install.sh"
+          "verify/$cli/install.sh" --check
+          test "$("$HOME/.local/bin/sshift" --version)" = "sshift $VERSION"
+          "$HOME/.local/bin/sshift" --doctor
+          test ! -e "$HOME/.config/herdr-app"
+          "verify/$cli/install.sh" --uninstall
+          test ! -e "$HOME/.local/bin/sshift"
+      - uses: actions/upload-artifact@v7
+        if: '!inputs.verify_tap'
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+  wsl:
+    needs: linux
+    if: '!inputs.verify_tap'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x86_64
+      - name: Exercise the x86_64 package inside WSL 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://cloud-images.ubuntu.com/wsl/releases/24.04/current'
+          $file = 'ubuntu-noble-wsl-amd64-24.04lts.rootfs.tar.gz'
+          $rootfs = Join-Path $env:RUNNER_TEMP $file
+          $name = "sshift-$env:GITHUB_RUN_ID"
+          $manifest = (Invoke-WebRequest "$url/SHA256SUMS").Content
+          if ($manifest -is [byte[]]) { $manifest = [Text.Encoding]::UTF8.GetString($manifest) }
+          $hash = (($manifest -split "`n" | Where-Object { $_.Trim().EndsWith(" $file") }) -split '\s+')[0]
+          if ($hash -notmatch '^[a-f0-9]{64}$') { throw 'Missing Ubuntu checksum' }
+          Invoke-WebRequest "$url/$file" -OutFile $rootfs
+          if ((Get-FileHash $rootfs).Hash -ne $hash) { throw 'Ubuntu checksum mismatch' }
+          wsl.exe --import $name "$env:RUNNER_TEMP\$name" $rootfs --version 2
+          if ($LASTEXITCODE) { throw 'WSL 2 import unavailable on this runner' }
+          try {
+            wsl.exe -d $name -- bash -ec 'uname -r | grep -i wsl2; sha256sum -c *.sha256; tar xzf *.tar.gz -C /tmp; cd /tmp/sshift-*-linux-x86_64; ./install.sh; ~/.local/bin/sshift --doctor; ./install.sh --uninstall'
+            if ($LASTEXITCODE) { throw 'WSL 2 CLI smoke check failed' }
+          } finally {
+            wsl.exe --unregister $name
+          }
