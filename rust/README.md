@@ -14,7 +14,7 @@ On Apple silicon, [install with Homebrew](https://github.com/justn-hyeok/sshift#
 | Linux x86_64 | linux-x86_64 | CLI only |
 | Linux aarch64 | linux-arm64 | CLI only |
 
-Linux builds use glibc. The build environments are Ubuntu 22.04 on x86_64 and Ubuntu 24.04 on ARM64. On WSL 2, check `uname -r` and `uname -m` inside your distribution and use its Linux package. WSL support is experimental. There is no native Windows or Intel Mac package.
+Linux builds use glibc. The build environments are Ubuntu 22.04 on x86_64 and Ubuntu 24.04 on ARM64. On WSL 2, check `uname -r` and `uname -m` inside your distribution and use its Linux package. [CI verified installation, offline checks and removal](https://github.com/justn-hyeok/sshift/actions/runs/52481628541/job/162358623081) on x86_64 Ubuntu 24.04 inside WSL 2. Remote sessions and ARM64 WSL remain unverified. There is no native Windows or Intel Mac package.
 
 Download the matching tarball and checksum together. Verify with `sha256sum -c FILE.tar.gz.sha256` on Linux or `shasum -a 256 -c FILE.tar.gz.sha256` on macOS, substituting the actual filename. Extract the archive and run:
 
