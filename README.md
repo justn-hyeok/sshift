@@ -37,6 +37,20 @@ mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
 
 Continue at [Herdr step 3](#start-in-herdr) or [start a CLI session](#first-cli-session). To remove the package, unlink only the plugin symlink you created, then run `brew uninstall sshift`.
 
+## Native CLI preview · 0.2.8
+
+The current stable download links below are for 0.2.7. Until the next release, use the source build for Linux x86_64 or ARM64. OpenSSH and stable Rust are required. Run these from a checkout on the machine where you type.
+
+```sh
+./rust/install.sh
+./rust/install.sh --check
+~/.local/bin/sshift --doctor
+```
+
+Linux installs the CLI only. Apple silicon also installs a Herdr mod. To update a managed installation, run `./rust/install.sh --upgrade` from the new checkout. Use `--uninstall` to remove unchanged managed files and keep settings. Back up older installations without a receipt manually.
+
+`sshift --doctor` checks for duplicate executables and a Herdr version mismatch. Set host defaults in an OpenSSH `Host` entry. Previews require an explicit `--predict` each session. Use `sshift --completions bash`, `zsh` or `fish` to print a completion script. See [platform and installation details](rust/README.md#native-cli-installation).
+
 ## Manual downloads
 
 | Where you work | Package | What you get |

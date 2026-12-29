@@ -1,10 +1,40 @@
 # sshift for Herdr and the standalone CLI
 
-The Rust client runs on the Mac where you type. Herdr Core and the agent
+The Rust client runs where you type. Linux supports the standalone CLI. Herdr integration targets Apple silicon Macs. Herdr Core and the agent
 run on the SSH host. The remote host does not need sshift. The standalone
 CLI also runs without Herdr.
 
 On Apple silicon, [install with Homebrew](https://github.com/justn-hyeok/sshift#install-with-homebrew-on-apple-silicon) for the CLI and optional Herdr plugin.
+
+## Native CLI installation
+
+| Operating system | CLI package suffix | Herdr |
+|---|---|---|
+| Apple silicon macOS | macos-arm64 | Included |
+| Linux x86_64 | linux-x86_64 | CLI only |
+| Linux aarch64 | linux-arm64 | CLI only |
+
+Linux builds use glibc. The build environments are Ubuntu 22.04 on x86_64 and Ubuntu 24.04 on ARM64. On WSL 2, check `uname -r` and `uname -m` inside your distribution and use its Linux package. WSL support is experimental. There is no native Windows or Intel Mac package.
+
+Download the matching tarball and checksum together. Verify with `sha256sum -c FILE.tar.gz.sha256` on Linux or `shasum -a 256 -c FILE.tar.gz.sha256` on macOS, substituting the actual filename. Extract the archive and run:
+
+```sh
+./install.sh
+./install.sh --check
+export PATH="$HOME/.local/bin:$PATH"
+sshift --doctor
+sshift --help
+```
+
+Keep the installer for maintenance. It verifies installed files against `~/.config/sshift/install.sha256` and refuses unknown or changed files. Use the same Herdr home for all operations. Homebrew users should use `brew upgrade sshift` and `brew uninstall sshift` instead.
+
+To enable completions in the current session, use the command for your shell after inspecting the generated script:
+
+| Shell | Command |
+|---|---|
+| Bash | `source <(sshift --completions bash)` |
+| Zsh (after compinit) | `source <(sshift --completions zsh)` |
+| Fish | `sshift --completions fish \| source` |
 
 ## Manual Herdr plugin installation on Apple silicon
 
@@ -189,6 +219,8 @@ test -d "$root/sshift.bak" &&
 
 ### Update a CLI installation
 
+For managed installs since 0.2.8, run `./install.sh --check` then `./install.sh --upgrade` from the new package. For older manual installations without a receipt, follow these backup steps.
+
 1. Locate the installed command at `~/.local/bin/sshift` and the plugin in
    `~/.config/herdr-app/mods/sshift`. If you set `HERDR_APP_HOME`, use
    its `mods/sshift` directory instead.
@@ -200,9 +232,8 @@ test -d "$root/sshift.bak" &&
 ## Standalone examples
 
 For a separate CLI installation, run `./install.sh` from the standalone
-macOS archive or from the source tree's `rust/` directory with a stable
-Rust toolchain. This installs both `~/.local/bin/sshift` and the mod and
-requires both paths to be unused. If you installed the plugin instead,
+macOS or Linux archive or from the source tree's `rust/` directory with a stable
+Rust toolchain. This installs `~/.local/bin/sshift` and, on Apple silicon only, the mod. Installation targets must be unused. If you installed the plugin instead,
 use its `bin/sshift` path in place of `sshift` in the examples.
 
 ```sh
@@ -299,7 +330,7 @@ repaints and more than 256 pending characters can fall back to remote echo.
 
 Close your sshift connections first. Forget only the added machine
 (for example, `hc machine rm sshift-devbox`). Its remote terminals remain.
-For the plugin, remove only the installed `mods/sshift` folder after all
+For managed CLI installations, run `./install.sh --uninstall` from the archive. Configuration stays in place. For a bundled plugin, run `./Install.command --uninstall` from the extracted ZIP to move the plugin into a new backup folder under the Herdr home. For legacy manual installs, remove only the installed `mods/sshift` folder after all
 entries using it are gone. For a separate CLI installation, also remove
 `~/.local/bin/sshift` if unused. Expired grants in
 `~/.config/sshift/<alias>.tabs/` can be removed.

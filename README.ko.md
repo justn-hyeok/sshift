@@ -40,6 +40,20 @@ mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
 
 아래 Herdr 안내의 ZIP 설치 단계는 건너뛴다. 삭제할 때는 직접 만든 플러그인 심볼릭 링크만 해제한 뒤 `brew uninstall sshift`를 실행한다.
 
+## 네이티브 CLI 미리보기 · 0.2.8
+
+아래 정식 다운로드는 0.2.7 기준이다. 다음 릴리스 전까지 Linux x86_64와 ARM64에서는 소스로 설치한다. 입력하는 기기에 OpenSSH와 최신 안정 Rust를 준비한 뒤 저장소 루트에서 실행한다.
+
+```sh
+./rust/install.sh
+./rust/install.sh --check
+~/.local/bin/sshift --doctor
+```
+
+Linux에는 CLI만, Apple Silicon에는 Herdr 모드도 설치된다. 새 소스의 `./rust/install.sh --upgrade`로 업데이트하고 `--uninstall`로 설정을 남긴 채 설치 파일을 제거한다. 설치 기록이 없는 기존 버전은 수동 백업이 필요하다.
+
+`sshift --doctor`로 실행 파일 중복과 Herdr 버전 차이를 확인할 수 있다. 호스트별 기본값은 SSH 설정의 `Host` 항목에 두고 미리보기는 세션마다 `--predict`로 켠다. `sshift --completions bash`에서 마지막 인자로 `bash`, `zsh`, `fish` 중 하나를 골라 자동완성 스크립트를 출력한다. [플랫폼별 설치 안내](rust/README.md#native-cli-installation)
+
 ## 수동 다운로드
 
 | 사용 환경 | 다운로드 | 설치 항목 |
