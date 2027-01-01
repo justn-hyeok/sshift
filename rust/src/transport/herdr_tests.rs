@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -9,6 +9,17 @@ impl Drop for TestGrant {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+// A group-writable grant is deliberately rejected, even when the host uses umask 002.
+fn write_grant(path: impl AsRef<std::path::Path>) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
 }
 
 fn attach(link: &mut Link) -> TestGrant {
@@ -22,7 +33,7 @@ fn attach(link: &mut Link) -> TestGrant {
             .as_nanos()
     ));
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("t2-123.preview"), b"").unwrap();
+    write_grant(dir.join("t2-123.preview"));
     link.base = Some(dir.clone());
     link.frame(
         false,
@@ -390,7 +401,7 @@ fn partial_repaint(resize: bool) {
     if resize {
         link.frame(false, 2, RESIZE, &[81, 0, 10, 0]);
     } else {
-        std::fs::write(&path, b"").unwrap();
+        write_grant(&path);
     }
     let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
     link.frame(true, 2, DATA, frame.as_bytes());
@@ -458,7 +469,7 @@ fn fresh_grant_cannot_reuse_old_composer() {
     std::fs::remove_file(&path).unwrap();
     let frame = "\x1b[3;1H────────\x1b[5;1H────────\x1b[6;1H? for shortcuts\x1b[4;1H❯ ";
     link.frame(true, 2, DATA, frame.as_bytes());
-    std::fs::write(path, b"").unwrap();
+    write_grant(path);
     link.frame(true, 2, DATA, b"\x1b[4;3H");
     link.local.clear();
     link.frame(false, 2, DATA, b"q");
@@ -676,7 +687,7 @@ fn tab_grant_is_live_at_epoch_and_revokes_before_the_next_key() {
     let mut link = Link::default();
     let grant = attach(&mut link);
     let (_, tab) = open_tab(&grant.0, "t2-123.preview");
-    std::fs::write(&tab, b"").unwrap();
+    write_grant(&tab);
     std::fs::File::open(&tab)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
@@ -722,7 +733,7 @@ fn tab_grant_close_cleans_up_and_reattach_cannot_reuse_the_id() {
         let mut link = Link::default();
         let grant = attach(&mut link);
         let (id, tab) = open_tab(&grant.0, stem);
-        std::fs::write(&tab, b"").unwrap();
+        write_grant(&tab);
         let open = grant.0.join(format!("{stem}.open"));
         link.frame(incoming, 2, CLOSE, b"");
         assert!(!open.exists(), "incoming={incoming}");
@@ -741,13 +752,13 @@ fn tab_grant_close_cleans_up_and_reattach_cannot_reuse_the_id() {
         );
         let (new_id, new_tab) = open_tab(&grant.0, stem);
         assert_ne!(new_id, id);
-        std::fs::write(&tab, b"").unwrap();
+        write_grant(&tab);
         link.frame(true, 2, DATA, frame.as_bytes());
         link.local.clear();
         link.frame(false, 2, DATA, b"Q");
         assert!(!link.views[&2].enabled);
         assert!(link.local.is_empty());
-        std::fs::write(&new_tab, b"").unwrap();
+        write_grant(&new_tab);
         link.frame(true, 2, DATA, frame.as_bytes());
         link.local.clear();
         link.frame(false, 2, DATA, b"z");
@@ -761,7 +772,7 @@ fn tab_grant_does_not_cross_to_a_new_channel() {
     let mut link = Link::default();
     let grant = attach(&mut link);
     let (id, tab) = open_tab(&grant.0, "t2-123.preview");
-    std::fs::write(&tab, b"").unwrap();
+    write_grant(&tab);
     link.frame(
         false,
         0,
@@ -1252,7 +1263,7 @@ fn attach_identity(link: &mut Link, fg_pid: u64) -> TestGrant {
             .as_nanos()
     ));
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("t2-123.preview"), b"").unwrap();
+    write_grant(dir.join("t2-123.preview"));
     attach_terminal(link, Some(&dir), &identity_terminal(fg_pid), false, 1, 2);
     TestGrant(dir)
 }
@@ -1333,7 +1344,7 @@ fn empty_foreground_name_fails_closed() {
 
 fn grant_until(dir: &std::path::Path) -> (String, std::path::PathBuf) {
     let (id, tab) = open_tab(dir, "t2-123.preview");
-    std::fs::write(&tab, b"").unwrap();
+    write_grant(&tab);
     (id, tab)
 }
 
@@ -1383,7 +1394,7 @@ fn until_resume_rejects_changed_pid() {
     link.frame(false, 2, DATA, b"Q");
     assert!(!link.views[&2].enabled);
     assert!(link.local.is_empty());
-    std::fs::write(&new_tab, b"").unwrap();
+    write_grant(&new_tab);
     link.frame(true, 2, DATA, b"");
     assert!(link.views[&2].enabled);
 }
@@ -1411,7 +1422,7 @@ fn until_resume_requires_resumed_attach() {
     link.frame(false, 2, DATA, b"Q");
     assert!(!link.views[&2].enabled);
     assert!(link.local.is_empty());
-    std::fs::write(&new_tab, b"").unwrap();
+    write_grant(&new_tab);
     link.frame(true, 2, DATA, b"");
     assert!(link.views[&2].enabled);
 }
@@ -1435,7 +1446,7 @@ fn until_resume_requires_terminal_pid() {
     link.frame(false, 2, DATA, b"Q");
     assert!(!link.views[&2].enabled);
     assert!(link.local.is_empty());
-    std::fs::write(&new_tab, b"").unwrap();
+    write_grant(&new_tab);
     link.frame(true, 2, DATA, b"");
     assert!(link.views[&2].enabled);
 }
@@ -1481,7 +1492,7 @@ fn until_resume_stays_off_after_close() {
         );
         let (new_id, new_tab) = open_tab(&grant.0, stem);
         assert_ne!(new_id, id);
-        std::fs::write(&new_tab, b"").unwrap();
+        write_grant(&new_tab);
         link.frame(true, 2, DATA, b"");
         assert!(link.views[&2].enabled);
     }
@@ -1705,6 +1716,33 @@ fn warm_wheel_burst_preserves_denied_backpressure_and_pending() {
     pending.parse(false, &mut buf).unwrap();
     assert_eq!(pending.remote, expected_wheels(3));
     assert_eq!(pending.take_frames()[1], 3);
+}
+
+#[test]
+fn local_counts_require_complete_frames_and_preserve_bytes() {
+    let mut link = Link {
+        framed: [true, true],
+        ..Link::default()
+    };
+    let mut wire = Queue::new();
+    send(&mut wire, 0, DATA, b"{}");
+    send(&mut wire, 7, CREDIT, &[1, 0, 0, 0]);
+    send(&mut wire, 7, RESIZE, &[80, 0, 24, 0]);
+    send(&mut wire, 7, CLOSE, &[]);
+    send(&mut wire, 9, DATA, &[]);
+    send(&mut wire, 9, DATA, &[1, 2]);
+    let mut buf = Vec::from(wire.clone());
+    let last = buf.pop().unwrap();
+    link.parse(false, &mut buf).unwrap();
+    assert_eq!(link.take_local_counts(), (0, 4));
+    assert_eq!(link.take_passed(), 0);
+    buf.push(last);
+    link.parse(false, &mut buf).unwrap();
+    assert_eq!(link.take_local_counts(), (1, 0));
+    assert_eq!(link.take_passed(), 1);
+    assert_eq!(link.remote, wire);
+    link.frame(true, 9, DATA, &[1]);
+    assert_eq!(link.take_local_counts(), (0, 0));
 }
 
 #[test]

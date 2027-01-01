@@ -1,10 +1,40 @@
 # sshift for Herdr and the standalone CLI
 
-The Rust client runs on the Mac where you type. Herdr Core and the agent
+The Rust client runs where you type. Linux supports the standalone CLI. Herdr integration targets Apple silicon Macs. Herdr Core and the agent
 run on the SSH host. The remote host does not need sshift. The standalone
 CLI also runs without Herdr.
 
 On Apple silicon, [install with Homebrew](https://github.com/justn-hyeok/sshift#install-with-homebrew-on-apple-silicon) for the CLI and optional Herdr plugin.
+
+## Native CLI installation
+
+| Operating system | CLI package suffix | Herdr |
+|---|---|---|
+| Apple silicon macOS | macos-arm64 | Included |
+| Linux x86_64 | linux-x86_64 | CLI only |
+| Linux aarch64 | linux-arm64 | CLI only |
+
+Linux builds use glibc. The build environments are Ubuntu 22.04 on x86_64 and Ubuntu 24.04 on ARM64. On WSL 2, check `uname -r` and `uname -m` inside your distribution and use its Linux package. [CI verified installation, offline checks and removal](https://github.com/justn-hyeok/sshift/actions/runs/52481628541/job/162358623081) on x86_64 Ubuntu 24.04 inside WSL 2. Remote sessions and ARM64 WSL remain unverified. There is no native Windows or Intel Mac package.
+
+Download the matching tarball and checksum together. Verify with `sha256sum -c FILE.tar.gz.sha256` on Linux or `shasum -a 256 -c FILE.tar.gz.sha256` on macOS, substituting the actual filename. Extract the archive and run:
+
+```sh
+./install.sh
+./install.sh --check
+export PATH="$HOME/.local/bin:$PATH"
+sshift --doctor
+sshift --help
+```
+
+Keep the installer for maintenance. It verifies installed files against `~/.config/sshift/install.sha256` and refuses unknown or changed files. Use the same Herdr home for all operations. Homebrew users should use `brew upgrade sshift` and `brew uninstall sshift` instead.
+
+To enable completions in the current session, use the command for your shell after inspecting the generated script:
+
+| Shell | Command |
+|---|---|
+| Bash | `source <(sshift --completions bash)` |
+| Zsh (after compinit) | `source <(sshift --completions zsh)` |
+| Fish | `sshift --completions fish \| source` |
 
 ## Manual Herdr plugin installation on Apple silicon
 
@@ -99,7 +129,7 @@ to read them in ms.
 7. Longest time the local output queue stayed nonempty in ns
 8. Reads paused for queue capacity at least once (1 or 0)
 9. Longest relay iteration in ns, excluding the wait for I/O
-10. Longest time in ns from local input readiness to an SSH write attempt
+10. Longest time in ns from local read readiness to an SSH write attempt in a relay iteration that completed input DATA
 11. Longest time the queue toward SSH stayed nonempty in ns
 12. Stall indicator (1 or 0)
 13. Input frames sent to a recognized agent with previews off
@@ -117,15 +147,24 @@ to read them in ms.
 25. Times cached rows were dropped because sensitive text was detected
 26. Times cached rows were dropped by a resize, a permission change, a full queue or a control key such as Ctrl+O
 27. Cached rows removed at the size limit
+28. Complete nonempty local DATA frames on nonzero channels, including pass-through input
+29. Complete local control frames (channel zero or any non-DATA type), including locally consumed credit
 
-Frame counts cover typing, pastes and mouse events. They never include content.
+Fields 28–29 count frames before preview or credit handling. Empty DATA on a
+nonzero channel, unframed handshakes and remote traffic contribute to neither.
+Input covers typing, pastes and mouse events. The log stores only numeric
+aggregates and timestamps. It omits payloads, keys, paths and channel IDs.
 
 To investigate a stall, start with the rows from 30 seconds before it through
 10 seconds after it. Look for a 1 in field 12. The relay flags a processing
 or dispatch time above 16ms, a queue held for more than 50ms in either
 direction, or reads paused for queue space. These thresholds are diagnostic.
-Field 10 starts when the relay notices input and ends at a write attempt.
-It excludes time waiting to be noticed and does not confirm delivery.
+In rows with 28–29, control traffic alone cannot raise field 10. Older rows
+can include control-only writes. A mixed batch contributes one timing sample
+starting at the poll that reported the final input fragment. The write attempt
+may still be serving earlier queued bytes. A zero can mean no qualifying sample.
+This interval excludes earlier waits and cannot establish delivery or real
+typing latency.
 
 Share only those rows and the local time with time zone.
 Samples reveal activity timing and volume but contain no typed text, terminal
@@ -180,6 +219,8 @@ test -d "$root/sshift.bak" &&
 
 ### Update a CLI installation
 
+For managed installs since 0.2.8, run `./install.sh --check` then `./install.sh --upgrade` from the new package. For older manual installations without a receipt, follow these backup steps.
+
 1. Locate the installed command at `~/.local/bin/sshift` and the plugin in
    `~/.config/herdr-app/mods/sshift`. If you set `HERDR_APP_HOME`, use
    its `mods/sshift` directory instead.
@@ -191,9 +232,8 @@ test -d "$root/sshift.bak" &&
 ## Standalone examples
 
 For a separate CLI installation, run `./install.sh` from the standalone
-macOS archive or from the source tree's `rust/` directory with a stable
-Rust toolchain. This installs both `~/.local/bin/sshift` and the mod and
-requires both paths to be unused. If you installed the plugin instead,
+macOS or Linux archive or from the source tree's `rust/` directory with a stable
+Rust toolchain. This installs `~/.local/bin/sshift` and, on Apple silicon only, the mod. Installation targets must be unused. If you installed the plugin instead,
 use its `bin/sshift` path in place of `sshift` in the examples.
 
 ```sh
@@ -290,7 +330,7 @@ repaints and more than 256 pending characters can fall back to remote echo.
 
 Close your sshift connections first. Forget only the added machine
 (for example, `hc machine rm sshift-devbox`). Its remote terminals remain.
-For the plugin, remove only the installed `mods/sshift` folder after all
+For managed CLI installations, run `./install.sh --uninstall` from the archive. Configuration stays in place. For a bundled plugin, run `./Install.command --uninstall` from the extracted ZIP to move the plugin into a new backup folder under the Herdr home. For legacy manual installs, remove only the installed `mods/sshift` folder after all
 entries using it are gone. For a separate CLI installation, also remove
 `~/.local/bin/sshift` if unused. Expired grants in
 `~/.config/sshift/<alias>.tabs/` can be removed.

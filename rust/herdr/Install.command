@@ -4,8 +4,10 @@ set -eu
 upgrade=0
 if [ "$#" -eq 1 ] && [ "$1" = --upgrade ]; then
     upgrade=1
+elif [ "$#" -eq 1 ] && [ "$1" = --uninstall ]; then
+    upgrade=2
 elif [ "$#" -ne 0 ]; then
-    echo "인자를 사용하지 마세요." >&2
+    echo "사용법: Install.command [--upgrade|--uninstall]" >&2
     exit 1
 fi
 
@@ -33,6 +35,7 @@ need() {
     [ ! -L "$1" ] && [ -f "$1" ] || fail "필요한 파일이 없습니다."
 }
 
+need "$src/VERSION"
 need "$src/main.js"
 need "$src/mod.json"
 need "$src/Install.command"
@@ -66,6 +69,7 @@ failed="$dest_root/sshift.failed"
 
 known_rel() {
     case "$1" in
+        VERSION) [ ! -L "$dest/VERSION" ] && [ -f "$dest/VERSION" ] ;;
         main.js | mod.json | Install.command | LICENSE | THIRD-PARTY-NOTICES.md | README.md | bin | bin/sshift)
             return 0
             ;;
@@ -149,6 +153,7 @@ replace_managed() {
     fi
 }
 
+[ ! -L "$dest_root" ] && [ ! -L "$mods" ] || conflict
 if exists "$dest_root" && [ ! -d "$dest_root" ]; then
     conflict
 fi
@@ -157,6 +162,13 @@ if exists "$mods" && [ ! -d "$mods" ]; then
 fi
 
 umask 077
+if [ "$upgrade" -eq 2 ]; then
+    managed_plugin || conflict
+    removed=$(/usr/bin/mktemp -d "$dest_root/sshift.removed.XXXXXX")
+    /bin/mv -- "$dest" "$removed/sshift" || fail "플러그인을 옮기지 못했습니다."
+    printf '플러그인을 해제했습니다. 백업 위치: %s\n' "$removed/sshift"
+    exit 0
+fi
 /bin/mkdir -p "$dest_root"
 tmp=$(/usr/bin/mktemp -d "$dest_root/.sshift.XXXXXX")
 cleanup() {
@@ -168,6 +180,7 @@ trap cleanup EXIT INT HUP TERM
 
 stage="$tmp/sshift"
 /bin/mkdir -p "$stage/bin"
+/usr/bin/install -m 644 "$src/VERSION" "$stage/VERSION"
 /usr/bin/install -m 644 "$src/main.js" "$stage/main.js"
 /usr/bin/install -m 644 "$src/mod.json" "$stage/mod.json"
 /usr/bin/install -m 644 "$src/LICENSE" "$stage/LICENSE"
@@ -200,7 +213,7 @@ if exists "$dest"; then
         fi
     done
     identical=1
-    for rel in main.js mod.json Install.command LICENSE THIRD-PARTY-NOTICES.md README.md bin/sshift; do
+    for rel in VERSION main.js mod.json Install.command LICENSE THIRD-PARTY-NOTICES.md README.md bin/sshift; do
         d="$dest/$rel"
         if [ -L "$d" ] || [ ! -f "$d" ]; then
             identical=0

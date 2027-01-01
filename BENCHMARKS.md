@@ -21,7 +21,12 @@ Ubuntu 24.04 runs both Rust builds against the same synthetic Codex prompt in a 
 - **입력** — 13개 언어의 확정 문자, 클릭, 스크롤, Enter, Backspace를 측정한다. IME 조합과 디스플레이 지연은 제외한다. 표본 수가 적으면 p95와 p99가 최댓값에 가까워진다.
 - **지연과 출력** — full은 응답을 0·50·100·200·400ms 늦춘다. JSON의 `ack_p50`은 응답까지 걸린 시간이다. 4MiB와 16MiB 출력은 바이트 일치 여부도 검사한다. CPU 시간과 최대 RSS는 벤치 실행 중 자식 프로세스 기준이다.
 - **비교** — 영문 입력 후 테스트 앱이 40ms 뒤에 응답한다. Local PTY와 sshift는 로컬에서, SSH와 Mosh 상시 예측은 루프백에서 실행한다. Local PTY 값에도 앱의 대기가 포함된다. 아래 실측 SSH 수치와는 환경이 다르다.
-- **판정** — 영문 또는 한글 미리보기가 0건이거나 기준 건수의 절반 미만이면 실패한다. 공유 러너에서 지연이 25% 이상 늘면 경고로 표시한다.
+- **판정** — 영문·한글 입력과 `scroll`, `scroll/400`은 미리보기가 기준 건수의 절반 미만이면 실패한다. 20→10은 통과하고 20→9와 20→0은 실패한다. 영문·한글은 기준이 없어도 표본이 없거나 미리보기가 실제 0건이면 실패한다. 공유 러너에서 지연이 25% 이상 늘면 경고로 표시한다.
+
+`previews vs base`는 실행 모드와 표본 수가 같고 양쪽에 표본과 미리보기 집계가 있으며 기준 미리보기가 1건 이상일 때만 변화율을 표시한다.
+집계 필드가 없는 경우는 `unsupported`, 표본이 없는 경우는 `no samples`로 구분한다.
+기준 항목이 없거나 기준 미리보기가 0건인 경우에도 비교를 건너뛰고 이유를 표시한다.
+표본이 있는데 미리보기가 한 번도 없으면 `previews`에 0이 표시된다. 합성 PTY의 첫 응답 시간만으로 실제 타이핑 지연을 판단할 수 없다.
 
 full의 `scroll/400`은 이전 화면을 네 번 보여준 뒤 휠 입력을 세 번 연속 보낸다.
 테스트 앱은 세 입력을 확인하고 400ms 뒤에 응답한다. 이때 처음 보던 줄이
@@ -156,7 +161,11 @@ Linux에서는 사용 가능한 CPU 하나에 벤치와 릴레이를 함께 배�
 python3 rust/bench_flood.py rust/target/release/sshift --output flood.json
 ```
 
-실행 요약에서 p50·p95·p99·최댓값을 ms로 볼 수 있다.
+전체 실행 후 [공개 대시보드](https://justn-hyeok.github.io/sshift/)와
+[요약](https://justn-hyeok.github.io/sshift/summary.md)의 **Herdr flood** 표에서
+현재 빌드와 기준 빌드의 표본 수, p50·p95·p99·최댓값(ms)을 비교할 수 있다.
+특히 표본 5개의 p99는 한 번의 지연에도 크게 흔들린다. 여러 번 실행해
+같은 경향이 반복되는지 확인한다. quick 모드에서는 이 표를 생략한다.
 `benchmark-artifact`에 현재 버전의 `flood.json`과 비교 대상이 있으면
 `flood-baseline.json`도 저장한다.
 

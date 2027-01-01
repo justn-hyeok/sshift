@@ -297,11 +297,16 @@ fn relay(
                 flush(local_out, &mut link.local)?;
             }
         }
-        if !eof && !link.remote.is_empty() {
+        let (input, control) = link.take_local_counts();
+        let writing = !eof && !link.remote.is_empty();
+        if input != 0 || control != 0 {
             let attempt = Instant::now();
-            if let Some(ready) = ready_at {
-                speed.dispatch(attempt, attempt.saturating_duration_since(ready));
-            }
+            let elapsed = ready_at
+                .filter(|_| writing)
+                .map(|ready| attempt.saturating_duration_since(ready));
+            speed.local_frames(attempt, input, control, elapsed);
+        }
+        if writing {
             flush(remote_in, &mut link.remote)?;
         }
         let done = Instant::now();

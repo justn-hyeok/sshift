@@ -11,7 +11,8 @@ const WINDOW: Duration = Duration::from_secs(1);
 const CACHE: Duration = Duration::from_secs(1);
 const MAX_LOG: u64 = 1 << 20;
 const QUEUE: usize = 16;
-const FIELDS: usize = 22 + CACHE_LOSSES;
+const LOCAL_COUNTS: usize = 22 + CACHE_LOSSES;
+const FIELDS: usize = LOCAL_COUNTS + 2;
 const MODE: u32 = 0o600;
 const WORK_OVERLOAD: u64 = 16_000_000;
 const QUEUE_OVERLOAD: u64 = 50_000_000;
@@ -38,6 +39,8 @@ struct Win {
     frames: [u64; 9],
     passed: u64,
     losses: [u64; CACHE_LOSSES],
+    local_input: u64,
+    local_control: u64,
 }
 
 pub struct Speed {
@@ -155,7 +158,8 @@ impl Speed {
             w.frames[8],
             w.passed,
         ]);
-        row[22..].copy_from_slice(&w.losses);
+        row[22..LOCAL_COUNTS].copy_from_slice(&w.losses);
+        row[LOCAL_COUNTS..].copy_from_slice(&[w.local_input, w.local_control]);
         self.send(row);
     }
 
@@ -225,12 +229,22 @@ impl Speed {
         self.roll(now);
     }
 
-    pub fn dispatch(&mut self, now: Instant, elapsed: Duration) {
+    pub fn local_frames(
+        &mut self,
+        now: Instant,
+        input: u64,
+        control: u64,
+        elapsed: Option<Duration>,
+    ) {
         if !self.live(now) {
             return;
         }
         self.mark(now);
-        self.win.max_dispatch = self.win.max_dispatch.max(elapsed.as_nanos() as u64);
+        self.win.local_input = self.win.local_input.saturating_add(input);
+        self.win.local_control = self.win.local_control.saturating_add(control);
+        if let Some(duration) = elapsed.filter(|_| input != 0) {
+            self.win.max_dispatch = self.win.max_dispatch.max(duration.as_nanos() as u64);
+        }
         self.roll(now);
     }
 
@@ -594,8 +608,8 @@ mod tests {
         let t = Instant::now();
         let mut s = Speed::new(Some(root.clone()));
         s.busy(t, Duration::from_millis(20));
-        s.dispatch(t + Duration::from_millis(10), Duration::from_millis(30));
-        s.dispatch(t + Duration::from_millis(20), Duration::from_millis(12));
+        s.local_frames(t, 1, 0, Some(Duration::from_millis(30)));
+        s.local_frames(t, 1, 0, Some(Duration::from_millis(12)));
         s.queues(t + Duration::from_millis(30), 0, 4);
         s.queues(t + Duration::from_millis(90), 0, 0);
         s.tick(t + WINDOW);
@@ -699,7 +713,7 @@ mod tests {
         let root = &d.0;
         let t = Instant::now();
         let mut s = Speed::new(Some(root.clone()));
-        s.dispatch(t, Duration::from_millis(17));
+        s.local_frames(t, 1, 0, Some(Duration::from_millis(17)));
         s.tick(t + WINDOW);
         s.queues(t + WINDOW, 0, 1);
         s.queues(t + WINDOW + Duration::from_millis(51), 0, 0);
@@ -736,7 +750,26 @@ mod tests {
     }
 
     #[test]
-    fn appends_cache_losses_last() {
+    fn control_only_writes_do_not_raise_input_dispatch_or_overload() {
+        let d = dir("control");
+        let t = Instant::now();
+        let mut s = Speed::new(Some(d.0.clone()));
+        s.local_frames(t, 0, 2, Some(Duration::from_millis(50)));
+        s.tick(t + WINDOW);
+        s.local_frames(t + WINDOW, 2, 1, Some(Duration::from_millis(3)));
+        s.local_frames(t + WINDOW, 0, 4, Some(Duration::from_millis(90)));
+        drop(s);
+        let r = rows(&d.0);
+        assert_eq!((r[0][8], r[0][10]), (0, 0));
+        assert_eq!((r[1][8], r[1][10]), (3_000_000, 0));
+        let log = fs::read_to_string(d.0.join("speed.log")).unwrap();
+        let mut lines = log.lines();
+        assert!(lines.next().unwrap().ends_with(" 0 2"));
+        assert!(lines.next().unwrap().ends_with(" 2 5"));
+    }
+
+    #[test]
+    fn appends_local_counts_after_cache_losses() {
         let d = dir("losses");
         let root = &d.0;
         let t = Instant::now();
@@ -746,7 +779,7 @@ mod tests {
         s.tick(t + WINDOW);
         drop(s);
         let log = fs::read_to_string(root.join("speed.log")).unwrap();
-        assert!(log.ends_with(" 0 1 3 3 4 5\n"), "{log}");
+        assert!(log.ends_with(" 0 1 3 3 4 5 0 0\n"));
         assert_eq!(rows(root).len(), 1);
     }
 }
