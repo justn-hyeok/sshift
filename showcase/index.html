@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>sshift · SSH / input preview</title>
+<meta name="description" content="Opt-in local input previews for Codex, Claude Code and agy over SSH. Supports committed CJK text, standalone terminals and Herdr.">
+<meta property="og:title" content="sshift · SSH / input preview">
+<meta property="og:description" content="Opt-in local input previews for Codex, Claude Code and agy over SSH. Supports committed CJK text, standalone terminals and Herdr.">
+<meta property="og:type" content="website">
+<style>
+:root{--paper:#10131b;--ink:#f4f5ff;--accent:#a9baff;--line:#35405d;--panel:#202942;--hot:#c8f58c;--soft:#cfd7ed}
+*{box-sizing:border-box}
+html[lang=en] [lang=ko],html[lang=ko] [lang=en]{display:none}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+main,header,footer{width:min(1160px,90%);margin:auto}
+header,nav,footer,.row,.actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header,footer,.row{justify-content:space-between}
+header,footer{padding:24px 0}
+header{border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:780;letter-spacing:-1px}
+.logo svg{background:var(--accent);color:var(--paper);border-radius:9px;padding:5px}
+a,button{color:inherit;font:600 14px/1.5 system-ui,sans-serif;text-decoration:none}
+button{background:none;padding:0;border:0;cursor:pointer}
+a:hover,button:hover{text-decoration:underline;text-underline-offset:4px}
+:focus-visible{outline:3px solid currentColor;outline-offset:4px}
+.hero{display:grid;grid-template-columns:1fr 1fr;gap:6vw;align-items:center;padding:clamp(52px,9vw,130px) 0}
+.hero>*{min-width:0}
+h1,h2,p{margin:0}
+h1{font-size:clamp(48px,5.6vw,83px);letter-spacing:-.064em;line-height:1.02;margin:22px 0;text-wrap:balance}
+html[lang=ko] h1{font-size:clamp(39px,4.5vw,68px);line-height:1.18}
+em{color:var(--accent);font-style:normal}
+p{font-size:18px;max-width:50ch}
+.actions{margin-top:30px}
+.cta,.panel button,#copy{border-radius:8px;padding:12px 19px;background:var(--accent);color:var(--paper);display:inline-block}
+code,.mono,.label,pre{font:14px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
+.label{font-size:12px;font-weight:bold;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.panel{background:var(--panel);color:white;border-radius:22px;padding:clamp(18px,3vw,40px);box-shadow:0 20px 45px -30px var(--panel)}
+.panel .label,.panel strong{color:var(--hot)}
+.panel button{background:var(--hot);color:var(--panel);padding:10px 14px}
+.panel .actions{gap:9px}
+.panel small{color:var(--soft);display:block;margin:12px 0 0}
+figure{margin:0}
+figcaption{font-size:13px;margin:14px 0 0;text-align:center}
+.start{display:grid;grid-template-columns:2fr 3fr;gap:5vw;align-items:center;padding:44px 0;border-block:1px solid var(--line)}
+h2{font-size:34px;line-height:1.2;letter-spacing:-.045em;margin-bottom:10px}
+.start p{font-size:16px}
+.start>div{min-width:0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+#copy{font-size:13px;padding:6px 12px}
+footer{gap:14px}
+input{width:100%;accent-color:var(--hot);margin:18px 0}.term{background:#0d1426;padding:4px 20px 22px;margin-bottom:24px;border-radius:12px;min-height:166px}.term small{margin-top:16px;font-size:11px;letter-spacing:.14em}.term span:after,.term strong:after{content:"▏"}h1{font-weight:650}.panel{border:1px solid var(--line)}
+@media(max-width:850px){.hero,.start{grid-template-columns:1fr;gap:38px}main,header,footer{max-width:620px}h1{font-size:clamp(46px,10vw,70px)}.start{gap:22px}}
+@media(max-width:450px){.logo{font-size:17px;gap:6px}nav{gap:10px}header{gap:8px}p{font-size:16px}pre,.mono{font-size:13px}}
+</style>
+<link rel="canonical" href="https://justn-hyeok.github.io/sshift/tour/">
+<meta property="og:url" content="https://justn-hyeok.github.io/sshift/tour/">
+</head>
+<body>
+<header><a class="logo" href="https://github.com/justn-hyeok/sshift"><svg width="34" height="34" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6 6-6 6m8-12 6 6-6 6m6 1h5"/></svg>sshift</a>
+<nav><button id="lang">한국어</button><a href="https://github.com/justn-hyeok/sshift">GitHub ↗</a></nav></header>
+<main>
+<section class="hero">
+<div><div class="label">SSH / input preview</div>
+<h1><span lang="en">See your typing<br><em>before the echo.</em></span><span lang="ko">원격 응답보다<br><em>먼저 보이는 입력.</em></span></h1>
+<p><span lang="en">Use Codex, Claude Code or agy over SSH. Preview committed text locally while the remote app receives your original input and sends its screen back.</span><span lang="ko">SSH로 Codex, Claude Code, agy를 쓸 때 확정된 글자를 먼저 보여줍니다. 원격 앱은 원래 입력을 그대로 받고, 화면이 도착하면 미리보기를 교체합니다.</span></p>
+<div class="actions"><a class="cta" href="#start"><span lang="en">Get started</span><span lang="ko">시작하기</span> ↓</a><a class="docs" href="https://github.com/justn-hyeok/sshift#readme"><span lang="en">Read the guide</span><span lang="ko">문서 읽기</span> ↗</a></div></div>
+<figure><div class="panel"><div class="row label"><label for="delay"><span lang="en">Simulated round trip</span><span lang="ko">가상 왕복 시간</span></label><output id="rtt" for="delay">450 ms</output></div>
+<input type="range" id="delay" min="100" max="1200" step="50" value="450">
+<div class="mono term"><small>SSH</small>❯ <span id="remote"></span><small>SSH + sshift</small>❯ <strong id="local"></strong></div>
+<button id="type"><span lang="en">Play keystrokes ▶</span><span lang="ko">타이핑 재생 ▶</span></button>
+<small><span lang="en">Illustration only. See the benchmarks for measured timings.</span><span lang="ko">설명용 예시입니다. 실측값은 벤치마크에서 확인하세요.</span></small></div><figcaption><span lang="en">Interactive simulation · runs entirely in this page</span><span lang="ko">이 페이지 안에서만 동작하는 모의 데모</span></figcaption></figure>
+</section>
+<section id="start" class="start">
+<div><h2><span lang="en">Get started</span><span lang="ko">시작하기</span></h2><p><span lang="en">Apple silicon with Homebrew. Previews start off. Keep them off when entering passwords, tokens or verification codes.</span><span lang="ko">Apple silicon Mac의 Homebrew 설치 명령입니다. 미리보기는 기본으로 꺼져 있습니다. 비밀번호, 토큰, 인증번호를 입력할 때는 켜지 마세요.</span></p></div>
+<div><div class="row"><span class="label">Terminal</span><button id="copy" aria-live="polite"><span lang="en">Copy</span><span lang="ko">복사</span></button></div>
+<pre id="command">brew install justn-hyeok/tap/sshift
+sshift --version</pre></div>
+</section></main>
+<footer><a href="https://github.com/justn-hyeok/sshift/blob/main/BENCHMARKS.md"><span lang="en">Benchmarks</span><span lang="ko">벤치마크</span> ↗</a><a href="https://github.com/justn-hyeok/sshift#manual-downloads"><span lang="en">Manual downloads</span><span lang="ko">수동 다운로드</span> ↗</a><a href="https://github.com/justn-hyeok">@justn-hyeok ↗</a></footer>
+<script>
+const $=id=>document.getElementById(id)
+const ko=()=>document.documentElement.lang==='ko'
+function language(k){
+ document.documentElement.lang=k?'ko':'en'
+ $('lang').textContent=k?'English':'한국어'
+ document.querySelector('.docs').href='https://github.com/justn-hyeok/sshift'+(k&&true?'/blob/main/README.ko.md':'#readme')
+}
+language(navigator.language.startsWith('ko'))
+$('lang').onclick=()=>language(!ko())
+$('copy').onclick=async()=>{
+ const b=$('copy')
+ try{
+  await navigator.clipboard.writeText($('command').textContent)
+  b.textContent=ko()?'복사됨':'Copied'
+ }catch{
+  const range=document.createRange()
+  range.selectNodeContents($('command'))
+  const s=window.getSelection()
+  s.removeAllRanges()
+  s.addRange(range)
+  b.textContent=ko()?'선택됨 · ⌘/Ctrl+C':'Selected · ⌘/Ctrl+C'
+ }
+}
+$('delay').oninput=()=>$('rtt').value=$('delay').value+' ms'
+$('type').onclick=()=>{
+ const line='테스트 실행 / run tests'
+ const delay=Number($('delay').value)
+ $('type').disabled=$('delay').disabled=true
+ $('local').textContent=$('remote').textContent=''
+ const interval=matchMedia('(prefers-reduced-motion: reduce)').matches?0:85
+ Array.from(line).forEach((letter,i)=>{
+  setTimeout(()=>$('local').textContent+=letter,i*interval)
+  setTimeout(()=>{
+   $('remote').textContent+=letter
+   if(i===line.length-1) $('type').disabled=$('delay').disabled=false
+  },i*interval+delay)
+ })
+}
+</script>
+</body>
+</html>

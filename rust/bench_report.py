@@ -17,7 +17,8 @@ REQUIRED_METRICS = (
     "backspace",
 )
 COMPARE_TRANSPORTS = ("local", "ssh", "mosh", "sshift")
-PREVIEW_METRICS = ("typing/en", "typing/ko")
+REQUIRED_PREVIEWS = ("typing/en", "typing/ko")
+PREVIEW_METRICS = REQUIRED_PREVIEWS + ("scroll", "scroll/400")
 HISTORY_MAX = 50
 MAX_JSON_BYTES = 1 << 20
 MAX_LABEL = 80
@@ -138,6 +139,44 @@ def parse_compare(raw):
     return metrics
 
 
+FLOOD_COLUMNS = ("metric", "build", "n", "p50", "p95", "p99", "max")
+FLOOD_NOTE = (
+    "Local Herdr relay under output load. flood/ko and flood/tiny time Korean "
+    "input through peer acknowledgement. On untracked channels, header measures "
+    "header delivery and key_ack measures input after the header arrives. "
+    "These timings exclude network and display latency. Small samples make "
+    "tail percentiles noisy, especially with five observations."
+)
+
+
+def parse_flood(raw):
+    if not isinstance(raw, dict):
+        raise InputError("flood must be an object with metrics")
+    metrics = parse_metrics(raw.get("metrics"), required=False)
+    for name, data in raw["metrics"].items():
+        if name not in metrics:
+            raise InputError("invalid flood metric name")
+        metric = metrics[name]
+        metric["max"] = finite_float(data.get("max"), name + ".max")
+        if not metric["n"] or not (
+            metric["p50"] <= metric["p95"] <= metric["p99"] <= metric["max"]
+        ):
+            raise InputError("invalid flood samples for " + name)
+    return metrics
+
+
+def flood_rows(current, baseline):
+    rows = []
+    for name in sorted(current.keys() | baseline.keys()):
+        for build, metrics in (("current", current), ("baseline", baseline)):
+            if name in metrics:
+                metric = metrics[name]
+                cells = [name, build, str(metric["n"])]
+                cells.extend(fmt_ms(metric[key]) for key in FLOOD_COLUMNS[3:])
+                rows.append(cells)
+    return rows
+
+
 def parse_history_entry(raw):
     if not isinstance(raw, dict):
         raise InputError("history entry must be an object")
@@ -189,7 +228,7 @@ def fmt_ms(value):
 
 
 def fmt_previews(metric):
-    if "previews" not in metric:
+    if "previews" not in metric or not metric["n"]:
         return "n/a"
     return "%d" % metric["previews"]
 
@@ -238,36 +277,47 @@ def merge_history(entries, current):
     return merged[-HISTORY_MAX:]
 
 
+def preview_comparison(current, baseline, name):
+    metric = current["metrics"][name]
+    if "previews" not in metric:
+        return None, "unsupported"
+    if not metric["n"]:
+        return None, "no samples"
+    if baseline is None or name not in baseline["metrics"]:
+        return None, "no baseline"
+    base = baseline["metrics"][name]
+    if "previews" not in base:
+        return None, "baseline unsupported"
+    if current["mode"] != baseline["mode"]:
+        return None, "different modes"
+    if not base["n"]:
+        return None, "no baseline samples"
+    if metric["n"] != base["n"]:
+        return None, "different sample counts"
+    if not base["previews"]:
+        return None, "no baseline previews"
+    return base["previews"], fmt_pct(pct_delta(metric["previews"], base["previews"]))
+
+
 def preview_failures(current, baseline):
     failures = []
     for name in PREVIEW_METRICS:
-        metric = current["metrics"][name]
-        if metric["n"] == 0:
+        metric = current["metrics"].get(name)
+        if metric is None:
+            continue
+        if name in REQUIRED_PREVIEWS and metric["n"] == 0:
             failures.append("functional loss: %s count is 0" % name)
             continue
-        if "previews" in metric and metric["previews"] == 0:
+        if name in REQUIRED_PREVIEWS and metric.get("previews") == 0:
             failures.append(
                 "functional loss: %s previews 0/%d" % (name, metric["n"])
             )
             continue
-        if baseline is None:
-            continue
-        base = baseline["metrics"].get(name)
-        if not base or "previews" not in metric or "previews" not in base:
-            continue
-        if base["previews"] <= 0:
-            continue
-        if metric["previews"] < PREVIEW_LOSS_RATIO * base["previews"]:
+        before, delta = preview_comparison(current, baseline, name)
+        if before is not None and metric["previews"] < PREVIEW_LOSS_RATIO * before:
             failures.append(
                 "functional loss: %s previews %d vs baseline %d (%s)"
-                % (
-                    name,
-                    metric["previews"],
-                    base["previews"],
-                    fmt_pct(
-                        pct_delta(metric["previews"], base["previews"])
-                    ),
-                )
+                % (name, metric["previews"], before, delta)
             )
     return failures
 
@@ -312,7 +362,7 @@ def metric_delta_cells(metric, base):
     )
 
 
-def render_summary(label, current, baseline, base_label, compare, warnings, failures):
+def render_summary(label, current, baseline, base_label, compare, warnings, failures, flood=()):
     lines = ["# sshift bench %s (%s)" % (md_ticks(label), current["mode"]), ""]
     for item in failures:
         lines.append("**fail:** %s" % item)
@@ -324,8 +374,10 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
         [
             "## Metrics",
             "",
-            "| metric | n | previews | p50 | p95 | p99 | p50 vs base | p95 vs base | p99 vs base |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "Synthetic PTY input times end at the first preview or peer acknowledgement. Small samples make tail percentiles noisy.",
+            "",
+            "| metric | n | previews | p50 | p95 | p99 | p50 vs base | p95 vs base | p99 vs base | previews vs base |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     base_metrics = None if baseline is None else baseline["metrics"]
@@ -333,7 +385,7 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
         metric = current["metrics"][name]
         base = None if base_metrics is None else base_metrics.get(name)
         lines.append(
-            "| %s | %d | %s | %s | %s | %s | %s |"
+            "| %s | %d | %s | %s | %s | %s | %s | %s |"
             % (
                 name,
                 metric["n"],
@@ -342,6 +394,7 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
                 fmt_ms(metric["p95"]),
                 fmt_ms(metric["p99"]),
                 metric_delta_cells(metric, base),
+                preview_comparison(current, baseline, name)[1],
             )
         )
     lines.extend(
@@ -366,6 +419,11 @@ def render_summary(label, current, baseline, base_label, compare, warnings, fail
                 fmt_pct(pct_delta(current["binary_bytes"], baseline["binary_bytes"])),
             )
         )
+    if flood:
+        lines.extend(["", "## Herdr flood", "", FLOOD_NOTE, ""])
+        lines.append("| " + " | ".join(FLOOD_COLUMNS) + " |")
+        lines.append("|---|---|" + "---:|" * (len(FLOOD_COLUMNS) - 2))
+        lines.extend("| " + " | ".join(row) + " |" for row in flood)
     if compare:
         names = []
         seen = set()
@@ -423,6 +481,7 @@ def html_metric_rows(current, baseline):
             cells.append(
                 '<span class="d%s">%s</span>' % (delta_class(delta), esc(fmt_pct(delta)))
             )
+        cells.append(esc(preview_comparison(current, baseline, name)[1]))
         rows.append("<tr><td>" + "</td><td>".join(cells) + "</td></tr>")
     return "\n".join(rows)
 
@@ -451,6 +510,21 @@ def html_compare(compare):
         "<section class=\"card\"><h2>Compare p50</h2><p>Local PTY and sshift run locally. SSH and Mosh use loopback. All peers delay their reply by 40ms.</p><div class=\"tbl\"><table>"
         "<thead><tr>%s</tr></thead><tbody>%s</tbody></table></div></section>"
         % (head, "".join(rows))
+    )
+
+
+def html_flood(rows):
+    if not rows:
+        return ""
+    head = "".join("<th>%s</th>" % esc(name) for name in FLOOD_COLUMNS)
+    body = "".join(
+        "<tr>" + "".join("<td>%s</td>" % esc(cell) for cell in row) + "</tr>"
+        for row in rows
+    )
+    return (
+        '<section class="card"><h2>Herdr flood</h2><p>%s</p>'
+        '<div class="tbl"><table><thead><tr>%s</tr></thead>'
+        '<tbody>%s</tbody></table></div></section>' % (esc(FLOOD_NOTE), head, body)
     )
 
 
@@ -581,7 +655,7 @@ def badge_svg(p50):
     )
 
 
-def render_html(label, current, baseline, base_label, compare, history, warnings, failures):
+def render_html(label, current, baseline, base_label, compare, history, warnings, failures, flood=()):
     resources = (
         "<tr><th>cpu</th><td>%s</td><td>%s</td></tr>"
         "<tr><th>rss</th><td>%d KiB</td><td>%s</td></tr>"
@@ -654,7 +728,7 @@ img.badge { height: 20px; vertical-align: middle; }
 <section class="card">
 <h2>Metrics</h2><p>Synthetic PTY. First preview or peer acknowledgement, whichever arrives first. Small samples make tail percentiles noisy. <a href="https://github.com/justn-hyeok/sshift/blob/main/BENCHMARKS.md">Method</a></p>
 <div class="tbl"><table>
-<thead><tr><th>metric</th><th>n</th><th>previews</th><th>p50</th><th>p50 Δ</th><th>p95</th><th>p95 Δ</th><th>p99</th><th>p99 Δ</th></tr></thead>
+<thead><tr><th>metric</th><th>n</th><th>previews</th><th>p50</th><th>p50 Δ</th><th>p95</th><th>p95 Δ</th><th>p99</th><th>p99 Δ</th><th>previews vs base</th></tr></thead>
 <tbody>
 %s
 </tbody></table></div>
@@ -685,7 +759,7 @@ img.badge { height: 20px; vertical-align: middle; }
         html_notes(warnings, "card warn"),
         html_metric_rows(current, baseline),
         resources,
-        html_compare(compare),
+        html_flood(flood) + html_compare(compare),
         trend_svg(history),
     )
 
@@ -713,6 +787,8 @@ def build_parser():
     parser.add_argument("--baseline", help="optional baseline bench_ci JSON")
     parser.add_argument("--base-label", help="baseline label")
     parser.add_argument("--compare", help="optional bench_compare JSON")
+    parser.add_argument("--flood", help="optional bench_flood JSON")
+    parser.add_argument("--flood-baseline", help="optional baseline bench_flood JSON")
     parser.add_argument("--history", help="optional prior history JSON")
     return parser
 
@@ -729,13 +805,19 @@ def main(argv=None):
         baseline = parse_report(load_json(args.baseline), "baseline")
         base_label = clean_text(args.base_label or "baseline", "base-label", MAX_LABEL)
     compare = parse_compare(load_json(args.compare)) if args.compare else None
+    if args.flood_baseline and not (args.flood and args.baseline):
+        raise InputError("--flood-baseline requires --flood and --baseline")
+    flood = flood_rows(
+        parse_flood(load_json(args.flood)) if args.flood else {},
+        parse_flood(load_json(args.flood_baseline)) if args.flood_baseline else {},
+    )
     prior = parse_history(load_json(args.history)) if args.history else []
     failures = preview_failures(current, baseline)
     warnings = noisy_warnings(current, baseline)
     history = merge_history(prior, snapshot(current, label))
     out = Path(args.out)
     summary = render_summary(
-        label, current, baseline, base_label, compare, warnings, failures
+        label, current, baseline, base_label, compare, warnings, failures, flood
     )
     write_text(out / "summary.md", summary if summary.endswith("\n") else summary + "\n")
     write_text(out / "history.json", json.dumps(history, indent=2, sort_keys=True) + "\n")
@@ -743,7 +825,7 @@ def main(argv=None):
     write_text(
         out / "index.html",
         render_html(
-            label, current, baseline, base_label, compare, history, warnings, failures
+            label, current, baseline, base_label, compare, history, warnings, failures, flood
         ),
     )
     write_github_summary(summary)

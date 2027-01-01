@@ -3,6 +3,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import struct
@@ -77,11 +78,13 @@ def exercise(binary, path, agent):
             if child.poll() is None:
                 child.kill()
             termios.tcsetattr(slave, termios.TCSANOW, saved)
-    with subprocess.Popen([binary, "--predict", "--show-pid", "--local", "--", agent],
+    flags = ["--stats"] if agent == "codex" else []
+    with subprocess.Popen([binary, "--predict", "--show-pid", *flags, "--local", "--", agent],
                           env=env,
-                          stdin=slave, stdout=slave, stderr=slave) as child:
+                          stdin=slave, stdout=slave, stderr=subprocess.PIPE) as child:
         try:
             expect(master, b"\033[4;3H")
+            assert expect(child.stderr.fileno(), b"\n").startswith(b"sshift pid=")
             os.write(master, b"\r")
             assert not select.select([master], [], [], 0.1)[0]
             os.write(master, KEYS)
@@ -103,10 +106,18 @@ def exercise(binary, path, agent):
             os.write(master, b"Q")
             assert b"Q" not in expect(master, b"\033[4;3H")
             child.send_signal(signal.SIGUSR1)
-            expect(master, b"sshift prediction off")
+            assert expect(child.stderr.fileno(), b"\n").strip() == b"sshift prediction off"
             os.write(master, b"!")
             assert b"!" not in expect(master, b"received")
             assert child.wait(timeout=5) == 0
+            report = child.stderr.read()
+            if flags:
+                assert re.fullmatch(
+                    rb"sshift confirmed_edits=\d+ unmatched_edits=\d+ expired_overlays=\d+\n",
+                    report,
+                )
+            else:
+                assert not report
             current = termios.tcgetattr(slave)
             # macOS marks pending input when the driver returns to canonical mode.
             if sys.platform == "darwin":

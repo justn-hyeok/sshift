@@ -1,12 +1,36 @@
+mod completions;
+
 use crate::agents::Agent;
 use crate::transport::{pty, ssh};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 const USAGE: &str =
-    "Usage: sshift [--lang auto|en|ko] [--cwd DIR] [--predict [--show-pid] | --no-predict]
+    "Usage: sshift [--lang auto|en|ko] [--cwd DIR] [--predict [--show-pid] [--stats] | --no-predict]
               (HOST | --local) -- COMMAND [ARG...]
        sshift HOST
+       sshift --doctor
+       sshift --completions bash|zsh|fish
+
+First session:
+  sshift --doctor                       Check this installation offline
+  sshift devbox -- codex                Start directly, previews off
+  sshift --predict devbox -- codex      Preview non-sensitive input
+  sshift --predict --local -- claude    Try a supported agent locally
+
+Host presets:
+  Define Host devbox in ~/.ssh/config with HostName, User and Port.
+  Use that alias as HOST. Prediction still requires --predict each time.
+  Authenticate first with ssh devbox. Prediction uses SSH batch mode.
+
+Options:
+  --doctor      Check PATH, Herdr version, terminal and synthetic prompts
+  --completions Print completion script to stdout without changing shell files
+  --lang        Preview language: auto (default), en or ko
+  --local       Run COMMAND on this machine without SSH
+  --version, -V Print the CLI version
+  --help, -h    Show this help
+  --stats       Print aggregate edit counts to stderr after a --predict session
   --predict     Allow local previews in codex, claude or agy for this invocation.
                 Do not use for secrets. Default: direct execution.
   --no-predict  Run directly without a preview or local PTY relay
@@ -19,6 +43,7 @@ struct Options {
     lang: String,
 
     show_pid: bool,
+    stats: bool,
     command: Command,
 }
 
@@ -33,6 +58,7 @@ fn parse(args: Vec<String>) -> io::Result<Option<Options>> {
     let (mut local, mut predict, mut no_predict, mut show_pid) = (false, false, false, false);
     let mut positional = Vec::new();
     let mut explicit = false;
+    let mut stats = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" => {
@@ -44,6 +70,7 @@ fn parse(args: Vec<String>) -> io::Result<Option<Options>> {
             "--local" => local = true,
             "--predict" => predict = true,
             "--no-predict" => no_predict = true,
+            "--stats" => stats = true,
             "--show-pid" => show_pid = true,
             "--lang" => lang = args.next().ok_or_else(|| invalid("missing language"))?,
             "--cwd" => cwd = Some(args.next().ok_or_else(|| invalid("missing directory"))?),
@@ -58,6 +85,9 @@ fn parse(args: Vec<String>) -> io::Result<Option<Options>> {
     }
     if cwd.as_deref() == Some("") {
         return Err(invalid("--cwd requires a directory"));
+    }
+    if stats && !predict {
+        return Err(invalid("--stats requires --predict"));
     }
     if (no_predict && predict) || (show_pid && !predict) {
         return Err(invalid(
@@ -122,11 +152,22 @@ fn parse(args: Vec<String>) -> io::Result<Option<Options>> {
         preview: kind.filter(|_| predict),
         lang,
         show_pid,
+        stats,
         command,
     }))
 }
 
 pub fn run(args: Vec<String>) -> io::Result<i32> {
+    if matches!(args.as_slice(), [flag] if flag == "--doctor") {
+        return Ok(crate::doctor::run());
+    }
+    if args.first().is_some_and(|flag| flag == "--completions") {
+        let [_, shell] = args.as_slice() else {
+            return Err(invalid("usage: sshift --completions bash|zsh|fish"));
+        };
+        print!("{}", completions::script(shell)?);
+        return Ok(0);
+    }
     let Some(mut opts) = parse(args)? else {
         println!("{USAGE}");
         return Ok(0);
@@ -134,7 +175,19 @@ pub fn run(args: Vec<String>) -> io::Result<i32> {
     let Some(agent) = opts.preview else {
         return Err(opts.command.exec());
     };
-    pty::run(opts.command, agent, &opts.lang, opts.show_pid)
+    if opts.stats {
+        crate::prediction::enable_stats();
+    }
+    let status = pty::run(opts.command, agent, &opts.lang, opts.show_pid)?;
+    if opts.stats {
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr(),
+            "sshift {}",
+            crate::prediction::session_stats()
+        );
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -142,6 +195,31 @@ mod tests {
     use super::*;
     fn options(args: &[&str]) -> io::Result<Options> {
         parse(args.iter().map(|x| x.to_string()).collect()).map(Option::unwrap)
+    }
+
+    #[test]
+    fn diagnostics_do_not_capture_hosts_or_agent_arguments() {
+        assert!(options(&["doctor"]).unwrap().preview.is_none());
+        assert!(options(&["--doctor", "host"]).is_err());
+        assert!(options(&["--stats", "host"]).is_err());
+        assert!(options(&["--stats", "--no-predict", "host"]).is_err());
+        let direct = options(&["--local", "--", "codex", "--stats", "--doctor"]).unwrap();
+        assert!(!direct.stats);
+        assert_eq!(direct.command.get_args().count(), 2);
+        let opts = options(&["--predict", "--stats", "host", "--", "codex"]).unwrap();
+        assert!(opts.stats);
+    }
+
+    #[test]
+    fn completions_are_standalone() {
+        assert!(run(vec!["--completions".into()]).is_err());
+        assert!(run(vec!["--completions".into(), "bash".into(), "extra".into()]).is_err());
+        let opts = options(&["devbox", "--", "codex", "--completions", "bash"]).unwrap();
+        assert!(opts.preview.is_none());
+        assert_eq!(
+            opts.command.get_args().last().unwrap(),
+            "codex --completions bash"
+        );
     }
 
     #[test]

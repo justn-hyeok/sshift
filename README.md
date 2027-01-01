@@ -1,8 +1,12 @@
+[![sshift — See your input before the round trip.](showcase/banner.svg)](https://justn-hyeok.github.io/sshift/tour/)
+
 # sshift
+
+**Compare local previews with the remote echo.** · [Interactive tour](https://justn-hyeok.github.io/sshift/tour/)
 
 You’ve got to try sshift—it’s addictive as hell.
 
-[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.6](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.6)
+[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.7](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.7)
 
 [![Linux PTY English p50](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [Run benchmarks](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
 
@@ -33,12 +37,26 @@ mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
 
 Continue at [Herdr step 3](#start-in-herdr) or [start a CLI session](#first-cli-session). To remove the package, unlink only the plugin symlink you created, then run `brew uninstall sshift`.
 
+## Native CLI preview · 0.2.8
+
+The current stable download links below are for 0.2.7. Until the next release, use the source build for Linux x86_64 or ARM64. OpenSSH and stable Rust are required. Run these from a checkout on the machine where you type.
+
+```sh
+./rust/install.sh
+./rust/install.sh --check
+~/.local/bin/sshift --doctor
+```
+
+Linux installs the CLI only. Apple silicon also installs a Herdr mod. To update a managed installation, run `./rust/install.sh --upgrade` from the new checkout. Use `--uninstall` to remove unchanged managed files and keep settings. Back up older installations without a receipt manually.
+
+`sshift --doctor` checks for duplicate executables and a Herdr version mismatch. Set host defaults in an OpenSSH `Host` entry. Previews require an explicit `--predict` each session. Use `sshift --completions bash`, `zsh` or `fish` to print a completion script. See [platform and installation details](rust/README.md#native-cli-installation).
+
 ## Manual downloads
 
 | Where you work | Package | What you get |
 |---|---|---|
-| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
-| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.6/sshift-0.2.6-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
+| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
+| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
 | Linux or macOS with Python | [Python prototype](#python-prototype-for-linux) | Standalone command for typing previews |
 
 Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs share the command name `sshift`. For an existing installation, read the [upgrade guide](rust/README.md#update-or-restore-the-plugin) first.
@@ -48,7 +66,7 @@ Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs s
 Install sshift on the local Mac. The remote host needs Herdr Core and your agent.
 Replace `devbox` with an SSH alias that works with `ssh -oBatchMode=yes devbox true`.
 
-1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.6-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
+1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.7-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
 2. Unzip the file and double-click **sshift/Install.command**. macOS may block an unnotarized download.
 3. In the Herdr command palette, open **sshift · 입력 예측 설정**. Enter `devbox` and choose **머신 추가**.
 4. Start your agent on **sshift-devbox**. If you launched it from a shell, reattach the tab.
@@ -61,9 +79,9 @@ The relay records [local timing and byte counts](rust/README.md#speed-logs) by d
 Save the CLI archive and checksum in one folder. Run these commands there.
 
 ```sh
-shasum -a 256 -c sshift-0.2.6-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.6-macos-arm64.tar.gz &&
-  cd sshift-0.2.6-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.7-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.7-macos-arm64.tar.gz &&
+  cd sshift-0.2.7-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -78,7 +96,7 @@ The Python prototype is a standalone CLI for Linux and macOS. It has no
 Herdr integration. It requires Python 3.11+, Git, pipx and OpenSSH.
 
 ```sh
-pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.6'
+pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.7'
 sshift --help
 ```
 
@@ -102,6 +120,25 @@ sshift --predict --lang en my-host -- agy
 ```
 
 To try a locally installed CLI without SSH, run `sshift --predict --local -- codex`.
+
+## Offline checks and session counts (Rust v0.2.7)
+
+Use the standalone CLI installed above.
+
+```sh
+sshift --doctor
+sshift --predict --stats devbox -- codex
+```
+
+`--doctor` checks terminal availability and runs synthetic Korean input and password suppression checks for Codex, Claude Code and agy. It makes no connection. A failed synthetic check exits with 1. A non-interactive terminal is informational. Bare `sshift doctor` still connects to an SSH host named doctor.
+
+Use `--stats` only with non-sensitive prompts. At session end the standalone relay prints one line to stderr. The counters contain no input text or screen contents.
+
+- `confirmed_edits` counts pending edits consistent with the remote redraw.
+- `unmatched_edits` counts edits discarded when a redraw could not be matched.
+- `expired_overlays` counts timeouts. An expired preview can still match a later echo.
+
+Edits count Unicode scalar values, including Backspace. Submission, cancellation and sensitive prompt transitions can leave edits uncounted. These counters measure echo reconciliation. They cannot establish visual accuracy or network RTT.
 
 ## Input
 

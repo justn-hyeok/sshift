@@ -492,7 +492,9 @@ def grant_home(host):
     home = tmp.name
     tabs = os.path.join(home, ".config", "sshift", "%s.tabs" % host)
     os.makedirs(tabs)
-    open(os.path.join(tabs, "t2-123.preview"), "wb").close()
+    # Match the relay's grant permissions even with a group-writable umask.
+    grant = os.path.join(tabs, "t2-123.preview")
+    os.close(os.open(grant, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     env = os.environ.copy()
     env["HOME"] = home
     return tmp, env

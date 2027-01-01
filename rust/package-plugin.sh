@@ -59,7 +59,7 @@ if [ -n "$roam" ]; then
     fi
 fi
 
-for req in "$here/herdr/sshift/main.js" "$here/herdr/sshift/mod.json" "$here/herdr/Install.command" "$here/README.md"; do
+for req in "$here/herdr/sshift/main.js" "$here/herdr/sshift/mod.json" "$here/herdr/sshift/VERSION" "$here/herdr/Install.command" "$here/README.md"; do
     if [ ! -f "$req" ]; then
         echo "not found: $req" >&2
         exit 1
@@ -107,6 +107,7 @@ root="$tmp/sshift"
 /usr/bin/install -m 644 "$here/herdr/sshift/main.js" "$root/main.js"
 /usr/bin/install -m 644 "$here/herdr/sshift/mod.json" "$root/mod.json"
 /usr/bin/install -m 755 "$here/herdr/Install.command" "$root/Install.command"
+/usr/bin/install -m 644 "$here/herdr/sshift/VERSION" "$root/VERSION"
 /usr/bin/install -m 644 "$license" "$root/LICENSE"
 /usr/bin/install -m 644 "$notices" "$root/THIRD-PARTY-NOTICES.md"
 /usr/bin/install -m 644 "$here/README.md" "$root/README.md"
@@ -139,6 +140,7 @@ zip="$tmp/sshift.zip"
     CDPATH= cd -- "$tmp"
     set -- \
         sshift/main.js \
+        sshift/VERSION \
         sshift/mod.json \
         sshift/bin/sshift \
         sshift/Install.command \

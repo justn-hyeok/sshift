@@ -37,7 +37,7 @@ fn spawn(mut cmd: Command, mut ws: libc::winsize) -> io::Result<(Child, File)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            &raw mut ws,
         ))?;
         let master = File::from_raw_fd(master);
         let slave = File::from_raw_fd(slave);

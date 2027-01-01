@@ -75,6 +75,44 @@ def run_report(args, env=None):
 
 
 class BenchReport(unittest.TestCase):
+    def test_synthetic_preview_comparisons(self):
+        cases = [
+            # metric, baseline, current, mode, exit code, report text
+            ("scroll", metric(), metric(previews=0), "full", 1, "functional loss: scroll previews 0"),
+            ("scroll/400", metric(), metric(previews=0), "full", 1, "functional loss: scroll/400"),
+            ("typing/ko", metric(), metric(previews=10), "full", 0, "-50.0%"),
+            ("typing/ko", metric(), metric(previews=9), "full", 1, "functional loss: typing/ko"),
+            ("scroll", metric(previews=0), metric(previews=0), "full", 0, "no baseline previews"),
+            ("scroll", metric(), metric(previews=None), "full", 0, "unsupported"),
+            ("scroll", metric(previews=None), metric(previews=0), "full", 0, "baseline unsupported"),
+            ("scroll/400", None, metric(previews=0), "full", 0, "no baseline"),
+            ("scroll", metric(n=0, previews=0), metric(previews=0), "full", 0, "no baseline samples"),
+            ("scroll", metric(), metric(n=0, previews=0), "full", 0, "no samples"),
+            ("scroll", metric(), metric(n=3, previews=0), "full", 0, "different sample counts"),
+            ("scroll", metric(), metric(previews=0), "quick", 0, "different modes"),
+        ]
+        for name, before, after, mode, code, expected in cases:
+            with self.subTest(name=name, expected=expected), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                baseline, current = report(), report(mode=mode)
+                if before is not None:
+                    baseline["metrics"][name] = before
+                current["metrics"][name] = after
+                write_json(root / "base.json", baseline)
+                write_json(root / "current.json", current)
+                proc = run_report([
+                    "--current", str(root / "current.json"), "--label", "synthetic",
+                    "--baseline", str(root / "base.json"), "--out", str(root),
+                ])
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                for filename in ("summary.md", "index.html"):
+                    self.assertIn(expected, (root / filename).read_text(encoding="utf-8"))
+                shown = after.get("previews", "n/a") if after["n"] else "n/a"
+                prefix = "| %s | %d | %s |" % (name, after["n"], shown)
+                row = next(line for line in proc.stdout.splitlines() if line.startswith(prefix))
+                if not code:
+                    self.assertIn(expected, row)
+
     def test_writes_dashboard_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -271,6 +309,64 @@ class BenchReport(unittest.TestCase):
             self.assertIn("<circle", html)
             self.assertIn('r="4"', html)
             self.assertIn("only", html)
+
+    def test_flood_rows_with_and_without_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "site"
+            write_json(root / "current.json", report())
+            sample = dict(metric(n=68, previews=None), max=0.321)
+            write_json(root / "flood.json", {"metrics": {
+                "flood/ko": sample,
+                "unknown/1MiB/header": dict(sample, n=5),
+            }})
+            write_json(root / "prior.json", {"metrics": {
+                "flood/ko": dict(sample, max=0.678),
+            }})
+            args = [
+                "--current", str(root / "current.json"),
+                "--label", "now", "--out", str(out),
+            ]
+            self.assertEqual(run_report(args).returncode, 0)
+            self.assertNotIn("Herdr flood", (out / "index.html").read_text())
+            args.extend(["--flood", str(root / "flood.json")])
+            for baseline in (False, True):
+                if baseline:
+                    args.extend([
+                        "--baseline", str(root / "current.json"),
+                        "--flood-baseline", str(root / "prior.json"),
+                    ])
+                proc = run_report(args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                summary = (out / "summary.md").read_text()
+                self.assertIn("| flood/ko | current | 68 |", summary)
+                self.assertIn("| unknown/1MiB/header | current | 5 |", summary)
+                for text in (summary, (out / "index.html").read_text()):
+                    self.assertIn("Herdr flood", text)
+                    self.assertIn("Small samples", text)
+                    self.assertIn("0.321ms", text)
+                    self.assertEqual("0.678ms" in text, baseline)
+                self.assertNotIn("flood/ko", (out / "history.json").read_text())
+
+    def test_invalid_flood_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_json(root / "current.json", report())
+            args = [
+                "--current", str(root / "current.json"),
+                "--label", "now", "--out", str(root / "site"),
+            ]
+            path = root / "flood.json"
+            proc = run_report(args + ["--flood-baseline", str(path)])
+            self.assertIn("--flood-baseline requires", proc.stderr)
+            for changes in ({"n": 0}, {"max": 0.1}, {"max": None}):
+                sample = dict(metric(previews=None), max=0.5)
+                sample.update(changes)
+                write_json(path, {"metrics": {"flood/tiny": sample}})
+                proc = run_report(args + ["--flood", str(path)])
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("flood/tiny", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
 
     def test_compare_and_github_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

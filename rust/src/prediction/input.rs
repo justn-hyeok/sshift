@@ -66,10 +66,8 @@ fn sgr_mouse(data: &[u8]) -> Option<Mouse> {
         (0u8, rest)
     } else if let Some(rest) = rest.strip_prefix(b"64;") {
         (64u8, rest)
-    } else if let Some(rest) = rest.strip_prefix(b"65;") {
-        (65u8, rest)
     } else {
-        return None;
+        (65u8, rest.strip_prefix(b"65;")?)
     };
     let (x, rest) = sgr_coord(rest)?;
     let rest = rest.strip_prefix(b";")?;
