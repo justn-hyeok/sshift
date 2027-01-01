@@ -6,7 +6,7 @@
 
 You’ve got to try sshift—it’s addictive as hell.
 
-[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.7](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.7)
+[한국어](README.ko.md) · [Benchmarks](BENCHMARKS.md) · [Setup and troubleshooting](rust/README.md) · [v0.2.8](https://github.com/justn-hyeok/sshift/releases/tag/v0.2.8)
 
 [![Linux PTY English p50](https://justn-hyeok.github.io/sshift/badge.svg)](https://justn-hyeok.github.io/sshift/) · [Run benchmarks](https://github.com/justn-hyeok/sshift/actions/workflows/benchmarks.yml)
 
@@ -37,9 +37,9 @@ mkdir -p "$mods" && ln -s "$(brew --prefix sshift)/libexec/sshift" "$mods/"
 
 Continue at [Herdr step 3](#start-in-herdr) or [start a CLI session](#first-cli-session). To remove the package, unlink only the plugin symlink you created, then run `brew uninstall sshift`.
 
-## Native CLI preview · 0.2.8
+## Native CLI from source
 
-The current stable download links below are for 0.2.7. Until the next release, use the source build for Linux x86_64 or ARM64. OpenSSH and stable Rust are required. Run these from a checkout on the machine where you type.
+Linux x86_64 and ARM64 packages are [listed below](#manual-downloads). To build from source instead, install OpenSSH and stable Rust. Run these from a checkout on the machine where you type.
 
 ```sh
 ./rust/install.sh
@@ -55,8 +55,10 @@ Linux installs the CLI only. Apple silicon also installs a Herdr mod. To update 
 
 | Where you work | Package | What you get |
 |---|---|---|
-| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
-| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.7/sshift-0.2.7-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
+| Herdr on Apple silicon | [Plugin ZIP](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-herdr-macos-arm64.zip) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-herdr-macos-arm64.zip.sha256) | Herdr plugin with its own relay |
+| Terminal on Apple silicon | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-macos-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-macos-arm64.tar.gz.sha256) | `sshift` command and a Herdr plugin that uses it |
+| Terminal on Linux (x86_64) | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-linux-x86_64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-linux-x86_64.tar.gz.sha256) | `sshift` command only |
+| Terminal on Linux (ARM64) | [CLI archive](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-linux-arm64.tar.gz) · [SHA-256](https://github.com/justn-hyeok/sshift/releases/download/v0.2.8/sshift-0.2.8-linux-arm64.tar.gz.sha256) | `sshift` command only |
 | Linux or macOS with Python | [Python prototype](#python-prototype-for-linux) | Standalone command for typing previews |
 
 Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs share the command name `sshift`. For an existing installation, read the [upgrade guide](rust/README.md#update-or-restore-the-plugin) first.
@@ -66,7 +68,7 @@ Both Mac installers use the same Herdr plugin folder. The Rust and Python CLIs s
 Install sshift on the local Mac. The remote host needs Herdr Core and your agent.
 Replace `devbox` with an SSH alias that works with `ssh -oBatchMode=yes devbox true`.
 
-1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.7-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
+1. Save the ZIP and its checksum in one folder. Run `shasum -a 256 -c sshift-0.2.8-herdr-macos-arm64.zip.sha256` there. Continue only if it prints `OK`.
 2. Unzip the file and double-click **sshift/Install.command**. macOS may block an unnotarized download.
 3. In the Herdr command palette, open **sshift · 입력 예측 설정**. Enter `devbox` and choose **머신 추가**.
 4. Start your agent on **sshift-devbox**. If you launched it from a shell, reattach the tab.
@@ -79,9 +81,9 @@ The relay records [local timing and byte counts](rust/README.md#speed-logs) by d
 Save the CLI archive and checksum in one folder. Run these commands there.
 
 ```sh
-shasum -a 256 -c sshift-0.2.7-macos-arm64.tar.gz.sha256 &&
-  tar xzf sshift-0.2.7-macos-arm64.tar.gz &&
-  cd sshift-0.2.7-macos-arm64 &&
+shasum -a 256 -c sshift-0.2.8-macos-arm64.tar.gz.sha256 &&
+  tar xzf sshift-0.2.8-macos-arm64.tar.gz &&
+  cd sshift-0.2.8-macos-arm64 &&
   ./install.sh &&
   ~/.local/bin/sshift --version
 ```
@@ -96,7 +98,7 @@ The Python prototype is a standalone CLI for Linux and macOS. It has no
 Herdr integration. It requires Python 3.11+, Git, pipx and OpenSSH.
 
 ```sh
-pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.7'
+pipx install 'git+https://github.com/justn-hyeok/sshift.git@v0.2.8'
 sshift --help
 ```
 
