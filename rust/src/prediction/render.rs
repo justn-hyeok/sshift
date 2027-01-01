@@ -7,6 +7,9 @@ use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::Color;
 
+// Leaves the real, hidden cursor on the drawn one so that appended text replaces it.
+const DRAWN_CURSOR: &str = "\x1b[7m \x1b[27m\x1b[K\x1b[D";
+
 fn background(color: Color) -> String {
     match color {
         Color::Default => "\x1b[49m".into(),
@@ -190,7 +193,24 @@ impl Preview {
         changed
     }
 
+    fn ignored_reversal(&mut self, up: bool, now: Instant) -> bool {
+        let turn = self
+            .turn
+            .filter(|t| now.duration_since(t.at) < super::WHEEL_REVERSAL);
+        let ignored =
+            self.agent == Agent::Claude && turn.is_some_and(|t| t.up != up && !t.reversing);
+        self.turn = Some(super::WheelTurn {
+            up: if ignored { !up } else { up },
+            reversing: ignored,
+            at: now,
+        });
+        ignored
+    }
+
     pub(super) fn wheel(&mut self, up: bool, row: u16) {
+        if self.ignored_reversal(up, Instant::now()) {
+            return;
+        }
         let first = self.draft.as_ref().map(|d| d.first).unwrap_or(0);
         let end = first.saturating_sub(1);
         let (_, cols) = self.parser.screen().size();
@@ -632,6 +652,9 @@ impl Preview {
                 body.push(c);
                 width += n;
             }
+            if d.drawn_cursor {
+                body.push_str(DRAWN_CURSOR);
+            }
             let mut restore = Vec::new();
             for (r, bytes) in (d.row..=row).zip(s.rows_formatted(0, cols).skip(d.row.into())) {
                 restore.extend(format!("\x1b[{};1H\x1b[m\x1b[2K", r + 1).bytes());
@@ -681,6 +704,14 @@ impl Preview {
         } else {
             &line[start..]
         };
+        if d.drawn_cursor {
+            let paint = match append {
+                Some(text) => format!("{text}{DRAWN_CURSOR}"),
+                None => format!("\x1b[{}G{}{DRAWN_CURSOR}", col + 1, &line[start..]),
+            };
+            self.restore = self.restore_rows(d.row, d.row);
+            return paint.into_bytes();
+        }
         let bg = s
             .cell(d.row, col as u16)
             .map(|c| c.bgcolor())
